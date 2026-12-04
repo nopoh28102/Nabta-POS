@@ -126,6 +126,11 @@ test("connects, logs in, scans weighted goods, posts and prints an Arabic receip
   await expect(page.locator(".cart-line").filter({ hasText: "جبنة موزونة" })).toContainText("٠٫٣٧٥ كجم");
   await page.keyboard.press("F4");
   await expect(page.getByRole("heading", { name: "تأكيد الدفع" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Kashier POS", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "فوري", exact: true })).toHaveCount(0);
+  for (const method of ["نقدي", "بطاقة", "مختلط", "آجل"]) {
+    await expect(page.locator(".modal .payment-tabs").getByRole("button", { name: method, exact: true })).toBeVisible();
+  }
   await page.getByRole("button", { name: "إصدار الفاتورة" }).click();
   await expect(page.locator(".receipt")).toContainText("INV-");
   await page.emulateMedia({ media: "print" });
@@ -480,6 +485,20 @@ test("persists settings checkboxes after save and reload", async () => {
   await expect(page.locator("select[name=labelPrintTransport]")).toHaveValue("TSPL");
   await expect(page.locator("input[name=labelWidthMm]")).toHaveValue("50");
   await expect(page.locator("input[name=labelHeightMm]")).toHaveValue("30");
+});
+
+test("shows local-only diagnostics and retains backup access without remote connection controls", async () => {
+  await ensureDesktopSession();
+  await page.getByRole("button", { name: "الإعدادات", exact: true }).click();
+  await expect(page.getByRole("tab", { name: "تطبيق العملاء والاتصال" })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: "المدفوعات والتكاملات" })).toHaveCount(0);
+  await page.getByRole("tab", { name: "الخادم المحلي", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "حالة الخادم المحلي" })).toBeVisible();
+  await expect(page.getByText("خادم البيانات المحلي جاهز.", { exact: true })).toBeVisible();
+  await expect(page.getByText("عدم توفر الإنترنت لا يمنع البيع أو المخزون أو التقارير.", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "الإدارة والنسخ الاحتياطي" }).click();
+  await page.getByRole("tab", { name: "النسخ والاستعادة" }).click();
+  await expect(page.getByRole("button", { name: "إنشاء نسخة واختيار مكان الحفظ" })).toBeVisible();
 });
 
 test("shows the selected-path backup and safe import controls in settings", async () => {

@@ -305,7 +305,7 @@ async function enforceRetention(directory: string, days: number): Promise<void> 
   }
 }
 
-export function startBackupScheduler(db: Database, config: AppConfig): NodeJS.Timeout | null {
+export function startBackupScheduler(db: Database, config: AppConfig): (() => Promise<void>) | null {
   if ((config.NODE_ENV !== "production" && config.NABTA_LOCAL_MODE !== "1") || !config.BACKUP_DIR || (db.kind === "postgres" && (!config.PG_DUMP_PATH || !config.DATABASE_URL))) return null;
   const trigger = () => {
     void runAutomaticBackupIfDue(db, config).catch((error) => {
@@ -319,5 +319,10 @@ export function startBackupScheduler(db: Database, config: AppConfig): NodeJS.Ti
   firstCheck.unref();
   const timer = setInterval(trigger, 6 * 60 * 60 * 1000);
   timer.unref();
-  return timer;
+  return async () => {
+    clearTimeout(firstCheck);
+    clearInterval(timer);
+    // Database closure must not interrupt the in-flight archive/verification.
+    await automaticBackupInFlight?.catch(() => undefined);
+  };
 }

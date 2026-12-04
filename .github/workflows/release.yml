@@ -55,10 +55,17 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: اختبارات TypeScript
-        run: pnpm typecheck
+        run: |
+          pnpm --filter @nabta/domain build
+          pnpm --filter @nabta/contracts build
+          pnpm typecheck
 
       - name: اختبار سلامة بيانات التحديث الموقّع
-        run: node --test tests/signpath-release.test.mjs
+        run: node --test tests/signpath-release.test.mjs tests/local-installer.test.mjs
+
+      - name: اختبار حفظ بيانات Windows
+        shell: powershell
+        run: "& ./tests/local-installer-backup.test.ps1"
 
       - name: بناء التطبيق والخادم المحلي
         shell: pwsh
@@ -71,6 +78,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Desktop build failed" }
           node scripts/prepare-server-runtime.mjs
           if ($LASTEXITCODE -ne 0) { throw "Embedded server preparation failed" }
+          node scripts/prepare-installer-tools.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Installer safety tools preparation failed" }
 
       - name: تجهيز نسخة التطبيق غير المعبأة في NSIS
         run: pnpm --filter @nabta/desktop exec electron-builder --win --x64 --dir --publish never
@@ -126,6 +135,8 @@ jobs:
         run: |
           pnpm --filter @nabta/desktop exec electron-builder --win nsis --x64 --prepackaged ./release/win-unpacked --publish never -c.nsis.differentialPackage=false
           if ($LASTEXITCODE -ne 0) { throw "NSIS packaging failed" }
+          node scripts/verify-windows-package.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Local-only package verification failed" }
 
       - name: تحديد ملف التثبيت والتحقق منه
         id: installer

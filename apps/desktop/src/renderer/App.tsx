@@ -11,7 +11,6 @@ import {
 import type {
   CatalogProduct,
   ComprehensiveReportResponse,
-  DiscoveredServer,
   HardwareSettings,
   InvoiceDetailResponse,
   InvoiceKind,
@@ -77,6 +76,16 @@ function retailPackageLabel(product: CatalogProduct): string {
   return product.retailPackage?.label === "STACK" ? "عمود" : product.retailPackage?.label === "PACKET" ? "باكيت" : "عبوة";
 }
 
+function hasScannerNumericBarcode(barcodes: string[]): boolean {
+  return barcodes.some((barcode) => /^\d{8,14}$/.test(barcode));
+}
+
+function cartonContentLabel(kind: ReceiptLineDraft["cartonContent"]): string {
+  if (kind === "PACK") return "عبوة";
+  if (kind === "BAG") return "كيس";
+  return "قطعة";
+}
+
 type Screen =
   | "pos"
   | "products"
@@ -101,8 +110,6 @@ interface Config {
   serverUrl: string;
   terminalId?: string;
   certificateFingerprint: string;
-  deviceMode?: "PRIMARY" | "SECONDARY";
-  terminalRelayKey?: string;
 }
 interface CatalogPage {
   products: CatalogProduct[];
@@ -652,299 +659,6 @@ interface PosSession {
 
 function shouldHidePriceOnProductLabel(product: CatalogProduct): boolean {
   return /فوم|foam/iu.test(`${product.nameAr} ${product.category}`);
-}
-
-function ManualConnectionSetup({
-  initial,
-  onReady,
-}: {
-  initial: Config | null;
-  onReady: (config: Config, health: Health) => void;
-}): ReactNode {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    const data = new FormData(event.currentTarget);
-    try {
-      const payload = {
-        serverUrl: String(data.get("serverUrl")),
-        certificateFingerprint: String(data.get("fingerprint") ?? ""),
-        ...(String(data.get("terminalId") ?? "").trim()
-          ? { terminalId: String(data.get("terminalId")) }
-          : {}),
-      };
-      const config = await invoke<Config>({ operation: "config.set", payload });
-      const health = await invoke<Health>({ operation: "health" });
-      onReady(config, health);
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <Centered
-      title="ربط نبتة بخادم المتجر"
-      subtitle="يُحفظ عنوان الخادم وبصمة شهادته على هذا الجهاز فقط."
-    >
-      <form className="form-grid" onSubmit={(event) => void submit(event)}>
-        <Field label="عنوان الخادم">
-          <input
-            name="serverUrl"
-            defaultValue={initial?.serverUrl ?? "http://127.0.0.1:7443"}
-            dir="ltr"
-            required
-          />
-        </Field>
-        <Field label="بصمة شهادة TLS">
-          <input
-            name="fingerprint"
-            defaultValue={initial?.certificateFingerprint ?? ""}
-            dir="ltr"
-            placeholder="SHA256 fingerprint"
-          />
-        </Field>
-        <Field label="معرّف نقطة البيع (إن كان الخادم مُعدًا)">
-          <input
-            name="terminalId"
-            defaultValue={initial?.terminalId ?? ""}
-            dir="ltr"
-            placeholder="UUID"
-          />
-        </Field>
-        <p className="hint full">
-          الاتصال غير المشفّر مسموح فقط على هذا الجهاز أثناء التطوير. على شبكة
-          المتجر يلزم HTTPS وبصمة مطابقة.
-        </p>
-        {error && (
-          <div className="error full" role="alert">
-            {error}
-          </div>
-        )}
-        <button className="primary full" disabled={busy}>
-          {busy ? "جارٍ الاختبار…" : "حفظ واختبار الاتصال"}
-        </button>
-      </form>
-    </Centered>
-  );
-}
-
-function ConnectionSetup({
-  initial,
-  onReady,
-}: {
-  initial: Config | null;
-  onReady: (config: Config, health: Health) => void;
-}): ReactNode {
-  const [manual, setManual] = useState(false);
-  const [busy, setBusy] = useState(true);
-  const [error, setError] = useState("");
-  const [hostStarting, setHostStarting] = useState(false);
-
-  const discover = useCallback(async () => {
-    setBusy(true);
-    setError("");
-    try {
-      if (initial) {
-        try {
-          const health = await invoke<Health>({ operation: "health" });
-          onReady(initial, health);
-          return;
-        } catch {
-          /* Continue with LAN discovery when the saved server is unavailable. */
-        }
-      }
-      const candidates = await invoke<DiscoveredServer[]>({
-        operation: "servers.discover",
-      });
-      for (const candidate of candidates) {
-        try {
-          const config = await invoke<Config>({
-            operation: "config.set",
-            payload: {
-              serverUrl: candidate.serverUrl,
-              certificateFingerprint: candidate.certificateFingerprint ?? "",
-              ...(initial?.terminalId
-                ? { terminalId: initial.terminalId }
-                : {}),
-            },
-          });
-          const health = await invoke<Health>({ operation: "health" });
-          onReady(config, health);
-          return;
-        } catch {
-          /* Try the next discovered server. */
-        }
-      }
-      setError(
-        candidates.length
-          ? "تم العثور على خادم، لكن تعذر التحقق من اتصاله."
-          : "لم نعثر على خادم نبتة على الشبكة المحلية.",
-      );
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }, [initial, onReady]);
-
-  useEffect(() => {
-    void discover();
-  }, [discover]);
-  // The host task may need a moment to start after Windows finishes an install.
-  // Retry quietly so the user does not have to keep pressing the button.
-  useEffect(() => {
-    if (manual || busy || !error) return;
-    const timer = window.setTimeout(() => {
-      void discover();
-    }, 2_000);
-    return () => window.clearTimeout(timer);
-  }, [manual, busy, error, discover]);
-  async function startLocalHost(): Promise<void> {
-    setHostStarting(true);
-    setError("");
-    try {
-      await invoke<{ started: boolean }>({ operation: "host.start" });
-      window.setTimeout(() => {
-        void discover();
-      }, 1_500);
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setHostStarting(false);
-    }
-  }
-  if (manual)
-    return <ManualConnectionSetup initial={initial} onReady={onReady} />;
-  return (
-    <Centered
-      title="جارٍ البحث عن خادم نبتة"
-      subtitle="سيتم الاتصال تلقائيًا بأي خادم نبتة موثوق على شبكة المتجر."
-    >
-      <div className="connection-discovery" aria-live="polite">
-        {busy ? (
-          <>
-            <div className="spinner" />
-            <p>جارٍ اكتشاف الخوادم المحلية…</p>
-          </>
-        ) : (
-          <p>{error}</p>
-        )}
-        {!busy && (
-          <button type="button" onClick={() => void discover()}>
-            إعادة البحث
-          </button>
-        )}
-        {!busy && (
-          <button
-            type="button"
-            onClick={() => void startLocalHost()}
-            disabled={hostStarting}
-          >
-            {hostStarting
-              ? "جارٍ تشغيل الخادم…"
-              : "تشغيل هذا الجهاز كخادم رئيسي"}
-          </button>
-        )}
-        <button
-          type="button"
-          className="link-button"
-          onClick={() => setManual(true)}
-        >
-          إعداد الاتصال يدويًا من هنا
-        </button>
-      </div>
-    </Centered>
-  );
-}
-
-function ConnectionSettings({
-  initial,
-  onBack,
-}: {
-  initial: Config;
-  onBack?: () => void;
-}): ReactNode {
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
-  async function save(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    setBusy(true);
-    setMessage("");
-    const data = new FormData(event.currentTarget);
-    try {
-      const config = await invoke<Config>({
-        operation: "config.set",
-        payload: {
-          serverUrl: String(data.get("serverUrl")),
-          certificateFingerprint: String(data.get("fingerprint") ?? ""),
-          ...(String(data.get("terminalId") ?? "").trim()
-            ? { terminalId: String(data.get("terminalId")) }
-            : {}),
-        },
-      });
-      await invoke<Health>({ operation: "health" });
-      setMessage(`تم حفظ الاتصال بالخادم ${config.serverUrl}.`);
-    } catch (cause) {
-      setMessage(errorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <>
-      <PageHead
-        title="إعدادات الاتصال"
-        subtitle="الاتصال التلقائي يعمل افتراضيًا. استخدم هذه الصفحة عند الحاجة إلى تحديد خادم أو بصمة شهادة يدويًا."
-        action={
-          onBack && (
-            <button type="button" onClick={onBack}>
-              العودة
-            </button>
-          )
-        }
-      />
-      <section className="panel settings-panel">
-        <form className="form-grid" onSubmit={(event) => void save(event)}>
-          <Field label="عنوان الخادم">
-            <input
-              name="serverUrl"
-              defaultValue={initial.serverUrl}
-              dir="ltr"
-              required
-            />
-          </Field>
-          <Field label="بصمة شهادة TLS">
-            <input
-              name="fingerprint"
-              defaultValue={initial.certificateFingerprint}
-              dir="ltr"
-              placeholder="SHA256 fingerprint"
-            />
-          </Field>
-          <Field label="معرّف نقطة البيع">
-            <input
-              name="terminalId"
-              defaultValue={initial.terminalId ?? ""}
-              dir="ltr"
-              placeholder="UUID"
-            />
-          </Field>
-          {message && (
-            <div className="hint full" role="status">
-              {message}
-            </div>
-          )}
-          <button className="primary full" disabled={busy}>
-            {busy ? "جارٍ الحفظ والاختبار…" : "حفظ واختبار الاتصال"}
-          </button>
-        </form>
-      </section>
-    </>
-  );
 }
 
 function OwnerSetup({ onDone }: { onDone: () => void }): ReactNode {
@@ -1675,14 +1389,7 @@ function PosScreen({
   const [cashReceived, setCashReceived] = useState("");
   const [dialog, setDialog] = useState<{
     quote: QuoteResponse;
-    method: "CASH" | "CARD" | "MIXED" | "CREDIT" | "KASHIER_POS_CARD" | "FAWRY_REFERENCE";
-  } | null>(null);
-  const [electronicIntent, setElectronicIntent] = useState<{
-    intentId: string;
-    status: string;
-    amountMinor: number;
-    merchantOrderId: string;
-    deviceSerialNo?: string | null;
+    method: "CASH" | "CARD" | "MIXED" | "CREDIT";
   } | null>(null);
   const [customers, setCustomers] = useState<Partner[]>([]);
   const [customerId, setCustomerId] = useState(() => {
@@ -1939,7 +1646,6 @@ function PosScreen({
     setCartSaleTab(session.customerId ? "customer" : "direct");
     setCartQuantityDrafts({});
     setDialog(null);
-    setElectronicIntent(null);
   }
 
   function openNewPosSession(): void {
@@ -2361,7 +2067,6 @@ function PosScreen({
       )
         return;
       setCustomerId(customers[0]?.id ?? "");
-      setElectronicIntent(null);
       setCashReceived((quote.totalMinor / 100).toFixed(2));
       setDialog({ quote, method: "CASH" });
     } catch (cause) {
@@ -2383,25 +2088,7 @@ function PosScreen({
       // This is intentionally a per-sale choice. A cashier can skip paper
       // for small purchases without changing the terminal's default setting.
       const printCustomerReceipt = data.get("printReceipt") === "on";
-      const electronicMethod = dialog.method === "KASHIER_POS_CARD" || dialog.method === "FAWRY_REFERENCE" ? dialog.method : null;
       const shouldOpenCashDrawer = hardware.cashDrawerEnabled && (dialog.method === "CASH" || dialog.method === "MIXED");
-      if (electronicMethod && (!electronicIntent || electronicIntent.status !== "SUCCEEDED")) {
-        const started = await invoke<typeof electronicIntent & { intentId: string }>({
-          operation: "payments.intents.create",
-          payload: {
-            terminalId: shift.terminalId,
-            shiftId: shift.id,
-            quoteId: dialog.quote.quoteId,
-            method: electronicMethod,
-            idempotencyKey: crypto.randomUUID(),
-            printReceipt: printCustomerReceipt,
-            ...(electronicMethod === "FAWRY_REFERENCE" ? { customerName: String(data.get("fawryCustomerName") ?? "").trim() || undefined, customerMobile: String(data.get("fawryCustomerMobile") ?? "").trim(), customerEmail: String(data.get("fawryCustomerEmail") ?? "").trim() } : {}),
-          },
-        });
-        setElectronicIntent(started);
-        setNotice(electronicMethod === "KASHIER_POS_CARD" ? "تم إرسال إجمالي الفاتورة إلى ماكينة Kashier. انتظر تأكيد العملية ثم اضغط «تحقق من حالة الدفع»." : "تم إنشاء رقم فوري المرجعي. اطلب من العميل السداد في نقطة فوري، ثم اضغط «تحقق من حالة الدفع».");
-        return;
-      }
       if (dialog.method === "CASH" && cashReceivedMinor < dialog.quote.totalMinor) {
         throw new Error("المبلغ المستلم أقل من إجمالي الفاتورة.");
       }
@@ -2427,9 +2114,7 @@ function PosScreen({
                     amountMinor: dialog.quote.totalMinor,
                   },
                 ]
-              : electronicMethod
-                ? [{ method: electronicMethod, amountMinor: dialog.quote.totalMinor }]
-                : (() => {
+              : (() => {
                   const cash = minorFromInput(String(data.get("cash")));
                   return [
                     {
@@ -2449,7 +2134,6 @@ function PosScreen({
         shiftId: shift.id,
         quoteId: dialog.quote.quoteId,
         payments,
-        ...(electronicMethod && electronicIntent ? { paymentIntentId: electronicIntent.intentId } : {}),
         ...(dialog.method === "CREDIT" ? { customerId } : {}),
       };
       localStorage.setItem(PENDING_KEY, JSON.stringify({ key, salePayload }));
@@ -2463,7 +2147,6 @@ function PosScreen({
       setSalesSheetOpen(false);
       setDialog(null);
       setCashReceived("");
-      setElectronicIntent(null);
       setReceipt(printCustomerReceipt ? sale : null);
       setDiscount("0.00");
       if (printCustomerReceipt && hardware.receiptPrinterName) {
@@ -2489,23 +2172,6 @@ function PosScreen({
       setNotice(errorMessage(cause));
     } finally {
       salePostingRef.current = false;
-      setSalePosting(false);
-    }
-  }
-
-  async function verifyElectronicPayment(): Promise<void> {
-    if (!electronicIntent) return;
-    setSalePosting(true);
-    try {
-      const next = await invoke<typeof electronicIntent & { intentId: string }>({
-        operation: "payments.intents.verify",
-        payload: { intentId: electronicIntent.intentId },
-      });
-      setElectronicIntent(next);
-      setNotice(next.status === "SUCCEEDED" ? "تم التحقق من نجاح التحصيل. اضغط إتمام البيع لتسجيل الفاتورة." : `حالة Kashier الحالية: ${next.status}`);
-    } catch (cause) {
-      setNotice(errorMessage(cause));
-    } finally {
       setSalePosting(false);
     }
   }
@@ -2591,8 +2257,8 @@ function PosScreen({
       <h1 className="sr-only">نقطة البيع</h1>
       {!online && (
         <div className="offline">
-          الخادم غير متاح. المسودة محفوظة على هذا الجهاز، وإصدار الفاتورة متوقف
-          حتى عودة الاتصال.
+          خادم البيانات المحلي غير جاهز. المسودة محفوظة على هذا الجهاز، ولا تُصدر فاتورة
+          قبل عودة الخادم المحلي؛ اتصال الإنترنت غير مطلوب.
         </div>
       )}
       {notice && (
@@ -3448,22 +3114,6 @@ function PosScreen({
               <button
                 type="button"
                 disabled={salePosting}
-                className={dialog.method === "KASHIER_POS_CARD" ? "selected" : ""}
-                onClick={() => { setElectronicIntent(null); setDialog({ ...dialog, method: "KASHIER_POS_CARD" }); }}
-              >
-                Kashier POS
-              </button>
-              <button
-                type="button"
-                disabled={salePosting}
-                className={dialog.method === "FAWRY_REFERENCE" ? "selected" : ""}
-                onClick={() => { setElectronicIntent(null); setDialog({ ...dialog, method: "FAWRY_REFERENCE" }); }}
-              >
-                فوري
-              </button>
-              <button
-                type="button"
-                disabled={salePosting}
                 className={dialog.method === "MIXED" ? "selected" : ""}
                 onClick={() => setDialog({ ...dialog, method: "MIXED" })}
               >
@@ -3537,29 +3187,6 @@ function PosScreen({
                 />
               </Field>
             )}
-            {dialog.method === "FAWRY_REFERENCE" && (
-              <div className="payment-provider-status">
-                <b>دفع فوري برقم مرجعي</b>
-                <p>ينشئ البرنامج رقمًا مرجعيًا من فوري؛ لا تُسجل الفاتورة قبل أن يتحقق البرنامج من السداد.</p>
-                {!electronicIntent && <div className="two-columns">
-                  <Field label="اسم العميل (اختياري)"><input name="fawryCustomerName" autoComplete="name" /></Field>
-                  <Field label="هاتف العميل"><input name="fawryCustomerMobile" inputMode="numeric" pattern="01[0-9]{9}" placeholder="01xxxxxxxxx" required /></Field>
-                  <Field label="بريد العميل"><input name="fawryCustomerEmail" type="email" placeholder="name@example.com" required /></Field>
-                </div>}
-                {electronicIntent && <p dir="ltr">{electronicIntent.merchantOrderId} — {electronicIntent.status}{electronicIntent.deviceSerialNo ? ` — ${electronicIntent.deviceSerialNo}` : ""}</p>}
-                {electronicIntent && electronicIntent.status !== "SUCCEEDED" && (
-                  <button type="button" onClick={() => void verifyElectronicPayment()} disabled={salePosting}>تحقق من حالة الدفع</button>
-                )}
-              </div>
-            )}
-            {dialog.method === "KASHIER_POS_CARD" && (
-              <div className="payment-provider-status">
-                <b>دفع بالبطاقة أو NFC عبر ماكينة Kashier</b>
-                <p>سيُرسل إجمالي الفاتورة إلى الماكينة المربوطة بهذه النقطة. لا تُسجل الفاتورة قبل وصول التأكيد الموثوق من Kashier.</p>
-                {electronicIntent && <p dir="ltr">{electronicIntent.merchantOrderId} — {electronicIntent.status}{electronicIntent.deviceSerialNo ? ` — ${electronicIntent.deviceSerialNo}` : ""}</p>}
-                {electronicIntent && electronicIntent.status !== "SUCCEEDED" && <button type="button" onClick={() => void verifyElectronicPayment()} disabled={salePosting}>تحقق من حالة الدفع</button>}
-              </div>
-            )}
             <label className="toggle-row">
               <input
                 type="checkbox"
@@ -3574,7 +3201,7 @@ function PosScreen({
             </label>
             <p className="hint">يمكن إنهاء هذه الفاتورة بدون ورق؛ تظل مسجلة ويمكن طباعتها لاحقًا من الفواتير.</p>
             <p className="hint">
-              البطاقة هنا تسجيل محاسبي فقط؛ والآجل يخضع لحد ائتمان العميل.
+              البطاقة هنا تسجيل محاسبي فقط بعد التحصيل خارج البرنامج؛ والآجل يخضع لحد ائتمان العميل.
             </p>
             <div className="modal-actions">
               <button type="button" disabled={salePosting} onClick={() => { setCashReceived(""); setDialog(null); }}>
@@ -4163,7 +3790,7 @@ function ProductsScreen({
           if (reference.imageUrl) {
             const image = document.createElement("img");
             image.className = "reference-image";
-            image.src = reference.imageUrl;
+            image.src = `nabta-media://product/${encodeURIComponent(reference.barcode)}`;
             image.alt = reference.nameAr;
             image.addEventListener("error", () => image.remove());
             summary.append(image);
@@ -9065,7 +8692,7 @@ function SettingsScreen({
   currentUser?: User | undefined;
   onUserUpdated?: ((user: User) => void) | undefined;
 }): ReactNode {
-  type SettingsTab = "store" | "devices" | "payments" | "cloudflare" | "orders" | "management";
+  type SettingsTab = "store" | "devices" | "local" | "orders" | "management";
   const [settings, setSettings] = useState<BranchSettings | null>(null);
   const [activeTab, setActiveTab] = useState<SettingsTab>("store");
   const [taxEnabled, setTaxEnabled] = useState(taxSettings.enabled);
@@ -9360,18 +8987,8 @@ function SettingsScreen({
         >
           الإدارة والبيانات
         </button>
-        <button
-          id="settings-tab-payments"
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "payments"}
-          aria-controls="settings-panel-payments"
-          onClick={() => setActiveTab("payments")}
-        >
-          المدفوعات والتكاملات
-        </button>
-        <button id="settings-tab-cloudflare" type="button" role="tab" aria-selected={activeTab === "cloudflare"} aria-controls="settings-panel-cloudflare" onClick={() => setActiveTab("cloudflare")}>
-          تطبيق العملاء والاتصال
+        <button id="settings-tab-local" type="button" role="tab" aria-selected={activeTab === "local"} aria-controls="settings-panel-local" onClick={() => setActiveTab("local")}>
+          الخادم المحلي
         </button>
         <button id="settings-tab-orders" type="button" role="tab" aria-selected={activeTab === "orders"} aria-controls="settings-panel-orders" onClick={() => { setActiveTab("orders"); void refreshCustomerOrders(); }}>
           طلبات العملاء
@@ -9769,14 +9386,11 @@ function SettingsScreen({
       {activeTab === "management" && <div id="settings-panel-management" role="tabpanel" aria-labelledby="settings-tab-management">
         <ManagementPanel onDataReset={onDataReset} currentUser={currentUser} onUserUpdated={onUserUpdated} />
       </div>}
-      {activeTab === "payments" && <div id="settings-panel-payments" role="tabpanel" aria-labelledby="settings-tab-payments">
-        <PaymentIntegrationPanel currentUser={currentUser} terminalId={terminalId} />
-      </div>}
-      {activeTab === "cloudflare" && <div id="settings-panel-cloudflare" role="tabpanel" aria-labelledby="settings-tab-cloudflare">
-        <CloudflareConnectionPanel currentUser={currentUser} />
-      </div>}
+      {activeTab === "local" && <section id="settings-panel-local" role="tabpanel" aria-labelledby="settings-tab-local" className="panel operation-panel">
+        <LocalConnectionPanel terminalId={terminalId} onBackup={() => setActiveTab("management")} />
+      </section>}
       {activeTab === "orders" && <section id="settings-panel-orders" role="tabpanel" aria-labelledby="settings-tab-orders" className="panel operation-panel">
-        <div className="panel-title-row"><div><h2>طلبات العملاء أونلاين وماسنجر</h2><p className="hint">كل طلب يُحجز أولًا فقط. بعد مكالمتك للعميل اضغط «تأكيد وطباعة التجهيز»؛ الورقة تشمل الاسم والهاتف والعنوان والأصناف ورسوم التوصيل 20 ج.م، لكنها ليست فاتورة نهائية ولا تخصم المخزون.</p></div><button type="button" onClick={() => void refreshCustomerOrders()} disabled={ordersBusy}>تحديث</button></div>
+        <div className="panel-title-row"><div><h2>طلبات العملاء المحفوظة محليًا</h2><p className="hint">هذه الطلبات محفوظة في قاعدة بيانات الجهاز. لا يتم استقبال طلبات جديدة من الإنترنت في الإصدار المحلي. كل طلب يُحجز أولًا فقط. بعد مكالمتك للعميل اضغط «تأكيد وطباعة التجهيز»؛ الورقة تشمل الاسم والهاتف والعنوان والأصناف ورسوم التوصيل 20 ج.م، لكنها ليست فاتورة نهائية ولا تخصم المخزون.</p></div><button type="button" onClick={() => void refreshCustomerOrders()} disabled={ordersBusy}>تحديث</button></div>
         <div className="table-wrap"><table><thead><tr><th>المصدر والعميل</th><th>العنوان والتفاصيل</th><th>الإجمالي</th><th>الحالة</th><th>وقت الإرسال</th><th>إجراء</th></tr></thead><tbody>
           {customerOrders.map((order) => <tr key={order.id}><td><small>{order.source === "MESSENGER" ? "ماسنجر" : "المتجر الإلكتروني"}</small><br /><b>{order.customerName}</b><br /><small dir="ltr">{order.customerPhone}</small></td><td>{order.deliveryAddress}{order.notes ? <><br /><small>{order.notes}</small></> : null}<br /><small>{order.lines.length} أصناف</small></td><td><b>{formatMoney(order.totalMinor)}</b><br /><small>أصناف {formatMoney(order.subtotalMinor)} + توصيل {formatMoney(order.deliveryFeeMinor)}</small></td><td>{order.status === "PENDING" ? "بانتظار المراجعة" : order.status === "CONFIRMED" ? "مؤكد ومحجوز" : order.status === "FULFILLED" ? "تم التسليم" : "ملغي"}</td><td>{new Date(order.createdAt).toLocaleString("ar-EG")}</td><td><div className="table-actions">{order.status === "PENDING" && <><button type="button" className="primary" onClick={() => void confirmAndPrintCustomerOrder(order)} disabled={ordersBusy}>تأكيد وطباعة التجهيز</button><button type="button" className="danger" onClick={() => void updateCustomerOrder(order.id, "CANCELLED")} disabled={ordersBusy}>إلغاء</button></>}{order.status === "CONFIRMED" && <><button type="button" onClick={() => void printCustomerOrder(order)} disabled={ordersBusy}>إعادة طباعة التجهيز</button><small>أصدر الفاتورة النهائية من نقطة البيع عند التسليم، ثم سجل التحصيل الفعلي.</small></>}</div></td></tr>)}
           {!customerOrders.length && <tr><td colSpan={6} className="empty">لا توجد طلبات عملاء حتى الآن.</td></tr>}
@@ -9786,335 +9400,48 @@ function SettingsScreen({
   );
 }
 
-interface PaymentSettingsView {
-  provider: "KASHIER" | "FAWRY";
-  canEditLive: boolean;
-  environments: Array<{
-    environment: "TEST" | "LIVE";
-    merchantId: string | null;
-    webhookUrl: string;
-    merchantRedirectUrl: string;
-    relayUrl: string;
-    receiptPrintEnabled: boolean;
-    requestTimeoutMs: number;
-    retryLimit: number;
-    enabledMethods: unknown[];
-    configured: boolean;
-  }>;
-  devices: Array<{ terminalId: string; serialNo: string; active: boolean }>;
-}
-
-const kashierEnabledMethodOptions = [
-  ["KASHIER_POS_CARD", "ماكينة Kashier POS — بطاقة وNFC"],
-  ["MOBILE_WALLET", "محفظة إلكترونية"],
-  ["INSTAPAY_QR", "InstaPay — رمز QR"],
-  ["INSTAPAY_R2P", "InstaPay — طلب دفع"],
-] as const;
-
-function hasScannerNumericBarcode(barcodes: string[]): boolean {
-  return barcodes.some((barcode) => /^\d{8,14}$/.test(barcode));
-}
-
-function cartonContentLabel(kind: ReceiptLineDraft["cartonContent"]): string {
-  if (kind === "PACK") return "عبوة";
-  if (kind === "BAG") return "كيس";
-  return "قطعة";
-}
-
-function PaymentIntegrationPanel({ currentUser, terminalId }: { currentUser?: User | undefined; terminalId?: string | undefined }): ReactNode {
-  const [settings, setSettings] = useState<PaymentSettingsView | null>(null);
-  const [provider, setProvider] = useState<"KASHIER" | "FAWRY">("KASHIER");
-  const [environment, setEnvironment] = useState<"TEST" | "LIVE">("TEST");
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
-  const selected = settings?.environments.find((item) => item.environment === environment);
-  const refresh = async (): Promise<void> => {
-    try { setSettings(await invoke<PaymentSettingsView>({ operation: "payments.settings.get", payload: { provider } })); }
-    catch (cause) { setMessage(errorMessage(cause)); }
-  };
-  useEffect(() => { void refresh(); }, [provider]);
-  const isKashier = provider === "KASHIER";
-  const providerName = isKashier ? "Kashier" : "فوري";
-  async function save(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
+function LocalConnectionPanel({
+  terminalId,
+  onBackup,
+}: {
+  terminalId?: string | undefined;
+  onBackup: () => void;
+}): ReactNode {
+  const [health, setHealth] = useState<Health | null>(null);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  const refresh = useCallback(async () => {
     setBusy(true);
+    setError("");
     try {
-      await invoke({ operation: "payments.settings.update", payload: {
-        provider,
-        environment,
-        activateEnvironment: true,
-        merchantId: String(data.get("merchantId") ?? "").trim(),
-        ...(String(data.get("secretKey") ?? "").trim() ? { secretKey: String(data.get("secretKey")).trim() } : {}),
-        ...(String(data.get("apiKey") ?? "").trim() ? { apiKey: String(data.get("apiKey")).trim() } : {}),
-        ...(String(data.get("paymentApiKey") ?? "").trim() ? { paymentApiKey: String(data.get("paymentApiKey")).trim() } : {}),
-        ...(String(data.get("secureHashKey") ?? "").trim() ? { secureHashKey: String(data.get("secureHashKey")).trim() } : {}),
-        ...(String(data.get("relayToken") ?? "").trim() ? { relayToken: String(data.get("relayToken")).trim() } : {}),
-        webhookUrl: String(data.get("webhookUrl") ?? "").trim(),
-        merchantRedirectUrl: String(data.get("merchantRedirectUrl") ?? "").trim(),
-        relayUrl: String(data.get("relayUrl") ?? "").trim(),
-        receiptPrintEnabled: data.get("receiptPrintEnabled") === "on",
-        requestTimeoutMs: Number(data.get("requestTimeoutMs")) || 30000,
-        retryLimit: Number(data.get("retryLimit")) || 0,
-        enabledMethods: Array.from(data.getAll("enabledMethods")).map(String) as Array<"KASHIER_POS_CARD" | "FAWRY_REFERENCE" | "ONLINE_CARD" | "MOBILE_WALLET" | "PAYMENT_LINK" | "INSTAPAY_QR" | "INSTAPAY_R2P" | "BANK_INSTALLMENTS" | "BNPL" | "MEEZA_CARD">,
-        confirmationPassword: String(data.get("confirmationPassword") ?? ""),
-      } });
-      setMessage(`تم حفظ إعدادات ${providerName} المشفرة. لا تُعرض المفاتيح المحفوظة مرة أخرى.`);
-      await refresh();
-    } catch (cause) { setMessage(errorMessage(cause)); }
-    finally { setBusy(false); }
-  }
-  async function bindDevice(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    setBusy(true);
-    try {
-      await invoke({ operation: "payments.devices.bind", payload: { provider, terminalId: String(data.get("terminalId") ?? "").trim(), serialNo: String(data.get("serialNo") ?? "").trim(), isDefault: true, active: data.get("active") === "on" } });
-      setMessage(`تم حفظ بيانات ماكينة ${providerName} لنقطة البيع.`);
-      await refresh();
-    } catch (cause) { setMessage(errorMessage(cause)); }
-    finally { setBusy(false); }
-  }
-  async function testConnection(): Promise<void> {
-    setBusy(true);
-    try {
-      await invoke({ operation: "payments.methods.refresh", payload: { provider } });
-      setMessage(isKashier ? "تم الاتصال بـ Kashier واسترجاع وسائل الدفع المتاحة للحساب." : "إعداد فوري مكتمل محليًا ويمكن إنشاء رقم مرجعي عند إدخال بيانات التاجر.");
-    } catch (cause) { setMessage(errorMessage(cause)); }
-    finally { setBusy(false); }
-  }
-  async function reconcile(): Promise<void> {
-    setBusy(true);
-    try {
-      const result = await invoke<{ candidates: number; reconciled: number }>({ operation: "payments.reconcile", payload: { provider } });
-      setMessage(`اكتملت المراجعة: ${result.reconciled} من ${result.candidates} طلب دفع.`);
-    } catch (cause) { setMessage(errorMessage(cause)); }
-    finally { setBusy(false); }
-  }
-  return <section className="panel operation-panel" dir="rtl">
-    <h2>المدفوعات والتكاملات</h2>
-    <p className="hint">مفاتيح الدفع تحفظ مشفرة في الخادم المحلي ولا تُعرض بعد الحفظ. اجعل Kashier POS هو الخيار الرئيسي للبطاقة وNFC؛ فوري يبقى خيار رقم مرجعي منفصل.</p>
-    {message && <div className="notice">{message}</div>}
-    <div className="payment-tabs" role="tablist" aria-label="مزود الدفع">
-      <button type="button" role="tab" aria-selected={isKashier} className={isKashier ? "selected" : ""} onClick={() => setProvider("KASHIER")} disabled={busy}>Kashier POS — بطاقة وNFC</button>
-      <button type="button" role="tab" aria-selected={!isKashier} className={!isKashier ? "selected" : ""} onClick={() => setProvider("FAWRY")} disabled={busy}>فوري — رقم مرجعي</button>
-    </div>
-    <div className="payment-tabs" role="tablist" aria-label={`بيئة ${providerName}`}>
-      {(["TEST", "LIVE"] as const).map((value) => <button key={value} type="button" role="tab" aria-selected={environment === value} className={environment === value ? "selected" : ""} onClick={() => setEnvironment(value)} disabled={busy || (value === "LIVE" && !settings?.canEditLive)}>{value === "TEST" ? "وضع الاختبار" : "الوضع الفعلي"}</button>)}
-    </div>
-    <p className="hint">الحالة: {selected?.configured ? (isKashier ? "مُعدّ ويمكن اختبار ماكينة Kashier" : "مُعدّ ويمكن اختبار إنشـاء رقم فوري المرجعي") : (isKashier ? "يحتاج Merchant ID ومفاتيح Kashier ومفتاح تشفير الخادم" : "يحتاج Merchant Code وSecure Hash Key من فوري ومفتاح تشفير الخادم")}</p>
-    <form className="settings-form" onSubmit={(event) => void save(event)}>
-      <div className="two-columns">
-        <Field label={isKashier ? "Kashier Merchant ID" : "Fawry Merchant Code"}><input name="merchantId" required defaultValue={selected?.merchantId ?? ""} dir="ltr" /></Field>
-        <Field label="مهلة الاتصال (مللي ثانية)"><input name="requestTimeoutMs" type="number" min="3000" max="60000" defaultValue={selected?.requestTimeoutMs ?? 30000} dir="ltr" /></Field>
-        {isKashier ? <>
-          <Field label="Kashier Secret Key"><input name="secretKey" type="password" autoComplete="new-password" placeholder="اتركه فارغًا للإبقاء على القيمة الحالية" dir="ltr" /></Field>
-          <Field label="Kashier API Key"><input name="apiKey" type="password" autoComplete="new-password" placeholder="اتركه فارغًا للإبقاء على القيمة الحالية" dir="ltr" /></Field>
-          <Field label="Kashier Payment API Key"><input name="paymentApiKey" type="password" autoComplete="new-password" placeholder="اتركه فارغًا للإبقاء على القيمة الحالية" dir="ltr" /></Field>
-        </> : <Field label="Fawry Secure Hash Key"><input name="secureHashKey" type="password" autoComplete="new-password" placeholder="اتركه فارغًا للإبقاء على القيمة الحالية" dir="ltr" /></Field>}
-        <Field label="عدد المحاولات الآمنة"><input name="retryLimit" type="number" min="0" max="3" defaultValue={selected?.retryLimit ?? 0} dir="ltr" /></Field>
-        <Field label={`${providerName} Webhook URL`}><input name="webhookUrl" type="url" defaultValue={selected?.webhookUrl ?? ""} placeholder={isKashier ? "https://your-domain/v1/payments/webhooks/kashier/LIVE" : "https://your-domain/v1/payments/webhooks/fawry/LIVE"} dir="ltr" /><small className="hint">ضع رابطًا عامًا HTTPS فقط عند تجهيز Cloudflare Tunnel/Worker؛ لا يستخدمه البرنامج في وضعه المحلي دون إنترنت.</small></Field>
-        <Field label="رابط العودة للتوثيق (اختياري)"><input name="merchantRedirectUrl" type="url" defaultValue={selected?.merchantRedirectUrl ?? ""} placeholder="https://..." dir="ltr" /></Field>
-        <Field label="رابط وسيط HTTPS اختياري"><input name="relayUrl" type="url" defaultValue={selected?.relayUrl ?? ""} placeholder="https://..." dir="ltr" /></Field>
-        <Field label="رمز حماية الوسيط (إن وُجد)"><input name="relayToken" type="password" autoComplete="new-password" placeholder="اتركه فارغًا للإبقاء على القيمة الحالية" dir="ltr" /></Field>
-      </div>
-      <fieldset><legend>{isKashier ? "وسائل الدفع المفعلة في حساب Kashier" : "وسائل الدفع المفعلة للحساب"}</legend>
-        {(isKashier ? kashierEnabledMethodOptions : [['FAWRY_REFERENCE', 'فوري برقم مرجعي (Pay at Fawry)']]).map(([value, label]) => <label key={value} className="toggle-row"><input type="checkbox" name="enabledMethods" value={value} defaultChecked={selected?.enabledMethods.includes(value)} /><span>{label}</span></label>)}
-      </fieldset>
-      {isKashier && <p className="hint">فعّل المحفظة أو InstaPay هنا فقط إذا كانت ظاهرة كوسائل مفعّلة في حساب Kashier بعد «اختبار الاتصال وتحديث الوسائل». هذه العلامة تحفظ إعداد نبته ولا تمنح صلاحية غير مفعّلة من Kashier.</p>}
-      <label className="toggle-row"><input name="receiptPrintEnabled" type="checkbox" defaultChecked={selected?.receiptPrintEnabled ?? true} /><span>{isKashier ? "اطلب طباعة إيصال من ماكينة Kashier" : "اطبع إيصال نبته بعد تأكيد فوري"}</span></label>
-      <Field label="كلمة مرور المالك للتأكيد"><input name="confirmationPassword" type="password" required autoComplete="current-password" /></Field>
-      <div className="modal-actions"><button className="primary" disabled={busy || currentUser?.role !== "OWNER"}>حفظ إعدادات {providerName}</button><button type="button" disabled={busy || !selected?.configured} onClick={() => void testConnection()}>{isKashier ? "اختبار الاتصال وتحديث الوسائل" : "فحص إعداد فوري"}</button><button type="button" disabled={busy || !selected?.configured} onClick={() => void reconcile()}>مراجعة المدفوعات المعلّقة</button></div>
-    </form>
-    <hr />
-    <h3>{isKashier ? "ربط ماكينة Kashier" : "بيانات ماكينة فوري"}</h3>
-    <form className="two-columns" onSubmit={(event) => void bindDevice(event)}>
-      <Field label="معرّف نقطة البيع في نبته"><input name="terminalId" required defaultValue={terminalId ?? ""} placeholder="UUID" dir="ltr" /><small className="hint">يُنشأ ويُملأ تلقائيًا لهذا التثبيت.</small></Field>
-      <Field label={isKashier ? "Kashier POS Serial Number" : "رقم/معرّف ماكينة فوري"}><input name="serialNo" required dir="ltr" /></Field>
-      <label className="toggle-row"><input name="active" type="checkbox" defaultChecked /><span>الماكينة نشطة</span></label>
-      <div className="modal-actions"><button className="primary" disabled={busy}>حفظ الربط</button></div>
-    </form>
-    {!isKashier && <p className="hint">هذه البيانات توثيق للماكينة ونقطة البيع فقط إلى أن تزودنا فوري ببروتوكول ربط مباشر معتمد؛ لن يرسل البرنامج مبالغ للماكينة بطريقة غير موثقة.</p>}
-    {settings?.devices.length ? <ul className="hint">{settings.devices.map((device) => <li key={device.terminalId}><span dir="ltr">{device.terminalId}</span> ← <span dir="ltr">{device.serialNo}</span> {device.active ? "(نشطة)" : "(متوقفة)"}</li>)}</ul> : <p className="hint">لم تُربط أي ماكينة بعد.</p>}
-  </section>;
-}
-
-interface CloudflareConnectionView {
-  enabled: boolean;
-  autoStart: boolean;
-  configured: boolean;
-  tunnelTokenConfigured: boolean;
-  commerceSecretConfigured: boolean;
-  terminalRelaySecretConfigured: boolean;
-  terminalRelayUrl: string;
-  cloudflaredBundled: boolean;
-  publicApiUrl: string;
-  cloudCoreUrl: string;
-  cloudStoreConfigured: boolean;
-  cloudMigrationState: "NOT_STARTED" | "PENDING" | "IMPORTED";
-  running: boolean;
-}
-
-type CloudMigrationProgressView = {
-  phase: string;
-  percent: number;
-  messageAr: string;
-  completedChunks?: number;
-  totalChunks?: number;
-};
-
-function CloudflareConnectionPanel({ currentUser }: { currentUser?: User | undefined }): ReactNode {
-  const [connection, setConnection] = useState<CloudflareConnectionView | null>(null);
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [migrationProgress, setMigrationProgress] = useState<CloudMigrationProgressView | null>(null);
-  const [deviceMode, setDeviceMode] = useState<"PRIMARY" | "SECONDARY">("PRIMARY");
-  const refresh = async (): Promise<void> => {
-    try {
-      const [nextConnection, config] = await Promise.all([
-        invoke<CloudflareConnectionView>({ operation: "cloudflare.connection.get" }),
-        invoke<Config>({ operation: "config.get" }),
-      ]);
-      setConnection(nextConnection);
-      setDeviceMode(config.deviceMode === "SECONDARY" ? "SECONDARY" : "PRIMARY");
-    }
-    catch (cause) { setMessage(errorMessage(cause)); }
-  };
-  useEffect(() => { void refresh(); }, []);
-  useEffect(() => window.nabta.onCloudMigrationProgress((progress) => setMigrationProgress(progress)), []);
-  async function save(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    setBusy(true);
-    try {
-      const result = await invoke<CloudflareConnectionView>({
-        operation: "cloudflare.connection.update",
-        payload: {
-          enabled: data.get("enabled") === "on",
-          autoStart: data.get("autoStart") === "on",
-          ...(String(data.get("tunnelToken") ?? "").trim() ? { tunnelToken: String(data.get("tunnelToken")).trim() } : {}),
-          ...(String(data.get("commerceSharedSecret") ?? "").trim() ? { commerceSharedSecret: String(data.get("commerceSharedSecret")).trim() } : {}),
-          ...(String(data.get("terminalRelaySharedSecret") ?? "").trim() ? { terminalRelaySharedSecret: String(data.get("terminalRelaySharedSecret")).trim() } : {}),
-          terminalRelayUrl: String(data.get("terminalRelayUrl") ?? "").trim(),
-          publicApiUrl: String(data.get("publicApiUrl") ?? "").trim(),
-        },
-      });
-      setConnection(result);
-      setMessage(result.configured ? "تم حفظ الاتصال وإعادة تشغيل Cloudflare Tunnel تلقائيًا." : "تم حفظ الإعدادات. أدخل رمز النفق ومفتاح تطبيق العملاء لتفعيل الاتصال.");
-    } catch (cause) { setMessage(errorMessage(cause)); }
-    finally { setBusy(false); }
-  }
-  async function makePrimary(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    const pin = String(new FormData(event.currentTarget).get("enrollmentPin") ?? "");
-    setBusy(true);
-    try {
-      await invoke({ operation: "multi-terminal.primary.enable", payload: { enrollmentPin: pin } });
-      setDeviceMode("PRIMARY");
-      setMessage("تم تعيين هذا الجهاز رئيسيًا. ستبقى قاعدة البيانات هنا، وتستطيع الآن ربط أجهزة الكاشير الأخرى.");
-    } catch (cause) { setMessage(errorMessage(cause)); }
-    finally { setBusy(false); }
-  }
-  async function joinPrimary(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    setBusy(true);
-    try {
-      await invoke({ operation: "multi-terminal.join", payload: {
-        serverUrl: String(data.get("serverUrl") ?? "").trim(),
-        relayKey: String(data.get("relayKey") ?? "").trim(),
-        terminalName: String(data.get("terminalName") ?? "").trim(),
-        enrollmentPin: String(data.get("enrollmentPin") ?? "").trim(),
-      } });
-      setDeviceMode("SECONDARY");
-      setMessage("تم ربط هذا الكاشير بالمخزن الموحد. أعد تشغيل نبتة الآن ليستخدم قاعدة بيانات الجهاز الرئيسي.");
-    } catch (cause) { setMessage(errorMessage(cause)); }
-    finally { setBusy(false); }
-  }
-  async function migrateStoreToCloud(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    setBusy(true);
-    setMigrationProgress({ phase: "STARTING", percent: 0, messageAr: "يتم بدء فحص الاتصال السحابي…" });
-    try {
-      const result = await invoke<{ storeId: string; recordCount: number; chunkCount: number; status: "IMPORTED" }>({
-        operation: "cloud.migration.run",
-        payload: {
-          cloudUrl: String(data.get("cloudCoreUrl") ?? "").trim(),
-          ...(String(data.get("bootstrapKey") ?? "").trim() ? { bootstrapKey: String(data.get("bootstrapKey")).trim() } : {}),
-          ownerUsername: String(data.get("ownerUsername") ?? "").trim(),
-          ownerCloudPassword: String(data.get("ownerCloudPassword") ?? ""),
-        },
-      });
-      await refresh();
-      event.currentTarget.reset();
-      setMessage(`اكتمل نسخ ${result.recordCount} سجلًا على ${result.chunkCount} دفعة والتحقق منها في السحابة. النسخة المحلية ما زالت تعمل ولم يتم حذف أي بيانات.`);
+      const result = await invoke<Health>({ operation: "health" });
+      if (result.status !== "ok" || !result.setupCompleted) {
+        throw new Error("خادم البيانات المحلي لم يؤكد جاهزية بيانات المتجر.");
+      }
+      setHealth(result);
     } catch (cause) {
-      setMessage(errorMessage(cause));
-      setMigrationProgress(null);
+      setHealth(null);
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
     }
-    finally { setBusy(false); }
-  }
-  const canEdit = currentUser?.role === "OWNER";
-  return <section className="panel operation-panel" dir="rtl">
-    <h2>ربط تطبيق العملاء وCloudflare</h2>
-    <p className="hint">الاتصال المحلي يظل يعمل بلا إنترنت. عند التفعيل، يبدأ Cloudflare Tunnel من نفس جهاز نبتة بعد تثبيت البرنامج وعند تسجيل دخول Windows. لا تُعرض المفاتيح المحفوظة مرة أخرى.</p>
-    {message && <div className="notice">{message}</div>}
-    <p className="hint">الحالة: {connection?.running ? "النفق يعمل الآن" : connection?.configured ? "جاهز وسيبدأ مع نبتة" : "غير مكتمل"} · برنامج Cloudflare: {connection?.cloudflaredBundled ? "مضمّن" : "غير موجود"}</p>
-    <form className="settings-form" onSubmit={(event) => void save(event)}>
-      <div className="two-columns">
-        <Field label="رابط تطبيق العملاء العام (اختياري)">
-          <input name="publicApiUrl" type="url" defaultValue={connection?.publicApiUrl ?? ""} placeholder="https://market.example.com" dir="ltr" />
-        </Field>
-        <Field label="رمز Cloudflare Tunnel الجديد">
-          <input name="tunnelToken" type="password" autoComplete="new-password" placeholder={connection?.tunnelTokenConfigured ? "اتركه فارغًا للإبقاء على الرمز الحالي" : "ضع Tunnel Token"} dir="ltr" />
-        </Field>
-        <Field label="مفتاح ربط تطبيق العملاء الجديد">
-          <input name="commerceSharedSecret" type="password" autoComplete="new-password" placeholder={connection?.commerceSecretConfigured ? "اتركه فارغًا للإبقاء على المفتاح الحالي" : "ضع المفتاح السري للـ Worker"} dir="ltr" />
-        </Field>
-        <Field label="رابط كاشيرات نبتة عبر Cloudflare">
-          <input name="terminalRelayUrl" type="url" defaultValue={connection?.terminalRelayUrl ?? ""} placeholder="https://pos.example.com" dir="ltr" />
-        </Field>
-        <Field label="مفتاح أجهزة نبتة الموحد">
-          <input name="terminalRelaySharedSecret" type="password" autoComplete="new-password" placeholder={connection?.terminalRelaySecretConfigured ? "اتركه فارغًا للإبقاء على المفتاح الحالي" : "مفتاح Worker الخاص بالكاشيرات"} dir="ltr" />
-        </Field>
-      </div>
-      <label className="toggle-row"><input name="enabled" type="checkbox" defaultChecked={connection?.enabled} disabled={!canEdit || busy} /><span>تفعيل Cloudflare Tunnel لهذا الجهاز الأساسي</span></label>
-      <label className="toggle-row"><input name="autoStart" type="checkbox" defaultChecked={connection?.autoStart} disabled={!canEdit || busy} /><span>تشغيل نبتة والاتصال تلقائيًا بعد تسجيل دخول Windows</span></label>
-      <p className="hint">عند تغيير Cloudflare: ضع رمز النفق الجديد، وضع نفس مفتاح تطبيق العملاء في سرّ Worker الجديد ثم هنا. لا تفعّل جهازين على نفس النفق في الوقت نفسه.</p>
-      <div className="modal-actions"><button className="primary" disabled={!canEdit || busy}>حفظ الاتصال وإعادة التشغيل</button><button type="button" disabled={busy} onClick={() => void refresh()}>تحديث الحالة</button></div>
-    </form>
-    <details className="panel">
-      <summary>نسخ بيانات هذا المتجر إلى نبتة السحابية</summary>
-      <p className="hint">يُستخدم هذا من جهاز نبتة الذي عليه البيانات الأصلية فقط. ينشئ نبتة نسخة احتياطية، يختبر استعادتها، ثم يرفع دفعات قابلة للاستكمال ويتحقق من كل جدول. عند التحديث تبقى آخر نسخة سحابية سليمة فعّالة حتى يكتمل التحقق من النسخة الجديدة؛ لا يحذف النسخة المحلية ولا يبدل تشغيل الكاشير تلقائيًا.</p>
-      <p className="hint">الحالة: {connection?.cloudMigrationState === "IMPORTED" ? "توجد نسخة سحابية محمية ومتحقق منها. يمكنك تحديثها دون مفتاح التهيئة أو تغيير كلمة مرور المالك." : connection?.cloudMigrationState === "PENDING" ? "تم حفظ بيانات الاستكمال؛ يمكن متابعة النقل من نفس الجهاز." : "لم يُنشأ مخزن سحابي لهذا المتجر بعد."}</p>
-      <form className="settings-form" onSubmit={(event) => void migrateStoreToCloud(event)}>
-        <div className="two-columns">
-          <Field label="رابط نواة نبتة السحابية"><input name="cloudCoreUrl" type="url" required defaultValue={connection?.cloudCoreUrl ?? ""} placeholder="https://nabta-cloud-core.mahmoudnabih989.workers.dev" dir="ltr" /></Field>
-          <Field label="مفتاح التهيئة الأول (مرة واحدة فقط)"><input name="bootstrapKey" type="password" autoComplete="new-password" placeholder={connection?.cloudStoreConfigured ? "اتركه فارغًا لإعادة النقل أو الاستكمال" : "المفتاح الذي عيّنته في Cloudflare"} dir="ltr" /></Field>
-          <Field label="اسم مستخدم المالك الموجود في نبتة"><input name="ownerUsername" required={!connection?.cloudStoreConfigured || connection?.cloudMigrationState !== "IMPORTED"} autoComplete="username" placeholder={connection?.cloudMigrationState === "IMPORTED" ? "اختياري عند تحديث النسخة" : "مطلوب عند التهيئة"} dir="ltr" /></Field>
-          <Field label="كلمة مرور سحابية جديدة للمالك (12 حرفًا على الأقل)"><input name="ownerCloudPassword" type="password" minLength={12} required={!connection?.cloudStoreConfigured || connection?.cloudMigrationState !== "IMPORTED"} autoComplete="new-password" placeholder={connection?.cloudMigrationState === "IMPORTED" ? "اختيارية عند تحديث النسخة" : "مطلوبة عند التهيئة"} dir="ltr" /></Field>
-        </div>
-        <div className="modal-actions"><button className="primary" disabled={!canEdit || busy || deviceMode !== "PRIMARY"}>{connection?.cloudMigrationState === "PENDING" ? "استكمال النقل للسحابة" : connection?.cloudMigrationState === "IMPORTED" ? "إنشاء نسخة جديدة والتحقق ثم تحديث السحابة" : "إنشاء نسخة والتحقق ثم النقل للسحابة"}</button></div>
-      </form>
-      {migrationProgress && <div className="cloud-migration-progress" role="status" aria-live="polite">
-        <div className="cloud-migration-progress-head"><strong>{migrationProgress.messageAr}</strong><b>{migrationProgress.percent}%</b></div>
-        <div className="cloud-migration-progress-track" aria-label={`تقدم النقل ${migrationProgress.percent}%`}><span style={{ width: `${migrationProgress.percent}%` }} /></div>
-        {typeof migrationProgress.completedChunks === "number" && typeof migrationProgress.totalChunks === "number" && <small>تمت معالجة {migrationProgress.completedChunks} من {migrationProgress.totalChunks} دفعة.</small>}
-      </div>}
-    </details>
-    <hr />
-    <h3>المخزن الموحد والكاشيرات</h3>
-    <p className="hint">الحالة الحالية: {deviceMode === "PRIMARY" ? "هذا هو الجهاز الرئيسي وصاحب قاعدة البيانات" : "هذا كاشير متصل بالجهاز الرئيسي"}. لا يُشغّل النفق أو قاعدة بيانات مشتركة على الأجهزة الثانوية.</p>
-    {deviceMode !== "PRIMARY" && <form className="two-columns" onSubmit={(event) => void makePrimary(event)}><Field label="رمز تعيين الجهاز الرئيسي"><input name="enrollmentPin" type="password" inputMode="numeric" required /></Field><div className="modal-actions"><button className="primary" disabled={!canEdit || busy}>تعيين هذا الجهاز رئيسيًا</button></div></form>}
-    {deviceMode === "PRIMARY" && <details className="panel"><summary>تحويل هذا التثبيت إلى كاشير ثانوي متصل بالجهاز الرئيسي</summary><p className="hint">نفّذ هذا على الجهاز الثاني أو الثالث فقط؛ لا تنفذه على جهاز المخزن الرئيسي. لا يحذف أي بيانات محلية، لكنه يتوقف عن استخدامها بعد الربط.</p><form className="two-columns" onSubmit={(event) => void joinPrimary(event)}>
-      <Field label="اسم الكاشير الجديد"><input name="terminalName" required placeholder="كاشير 2" /></Field>
-      <Field label="رابط Cloudflare للكاشيرات"><input name="serverUrl" type="url" required defaultValue={connection?.terminalRelayUrl ?? ""} dir="ltr" /></Field>
-      <Field label="مفتاح أجهزة نبتة"><input name="relayKey" type="password" required autoComplete="new-password" /></Field>
-      <Field label="رمز ربط الجهاز"><input name="enrollmentPin" type="password" inputMode="numeric" required /></Field>
-      <div className="modal-actions full"><button className="primary" disabled={!canEdit || busy}>ربط هذا الجهاز ككاشير ثانوي</button></div>
-    </form></details>}
-  </section>;
+  }, []);
+  useEffect(() => { void refresh(); }, [refresh]);
+
+  return <>
+    <h2>حالة الخادم المحلي</h2>
+    <p className="hint">هذه النسخة تعمل على قاعدة بيانات مضمّنة على جهاز Windows نفسه، دون اتصال بخادم خارجي أو نفق أو شبكة. عدم توفر الإنترنت لا يمنع البيع أو المخزون أو التقارير.</p>
+    <div className={error ? "error" : "notice"} role="status" aria-live="polite">
+      {busy ? "جارٍ فحص جاهزية البيانات المحلية…" : error ? `الخادم المحلي غير جاهز: ${error}` : health ? "خادم البيانات المحلي جاهز." : "لم يتم فحص الحالة بعد."}
+    </div>
+    {terminalId && <p>معرّف نقطة البيع: <code dir="ltr">{terminalId}</code></p>}
+    <p className="hint">حافظ على مجلد بيانات نبتة في حساب Windows الحالي. عند التحديث ثبّت الإصدار فوق النسخة الحالية دون حذف البيانات، واحتفظ بنسخة احتياطية خارج الجهاز. إذا تعذر فتح البيانات، استخدم خيارات استعادة النسخة الاحتياطية من شاشة بدء البرنامج.</p>
+    <div className="modal-actions">
+      <button type="button" disabled={busy} onClick={() => void refresh()}>فحص الخادم المحلي</button>
+      <button type="button" onClick={onBackup}>الإدارة والنسخ الاحتياطي</button>
+    </div>
+    <p className="hint">الدفع النقدي، والبطاقة المسجلة محاسبيًا، والبيع المختلط والآجل تظل متاحة. التكاملات الإلكترونية الخارجية واستقبال الطلبات من الإنترنت متوقفة؛ السجلات السابقة محفوظة.</p>
+  </>;
 }
 
 function ManagementPanel({
@@ -11903,11 +11230,6 @@ export function App(): ReactNode {
     }
   }, []);
   useEffect(() => {
-    void invoke<Config>({ operation: "config.get" })
-      .then(setConfig)
-      .catch(() => undefined);
-  }, []);
-  useEffect(() => {
     document.documentElement.dataset.theme = theme;
     document.documentElement.style.colorScheme = theme;
     try {
@@ -11923,8 +11245,15 @@ export function App(): ReactNode {
       setBootError("");
       try {
         await invoke({ operation: "host.start" });
-        await invoke<Health>({ operation: "health" });
-        if (active) setBootState("ready");
+        const health = await invoke<Health>({ operation: "health" });
+        if (health.status !== "ok" || !health.setupCompleted) {
+          throw new Error("الخادم المحلي لم يؤكد جاهزية بيانات المتجر؛ لا تبدأ بيعًا جديدًا قبل التحقق من النسخة الأصلية.");
+        }
+        const localConfig = await invoke<Config>({ operation: "config.get" });
+        if (active) {
+          setConfig(localConfig);
+          setBootState("ready");
+        }
       } catch (cause) {
         if (active) {
           setBootError(errorMessage(cause));
@@ -11936,16 +11265,13 @@ export function App(): ReactNode {
       active = false;
     };
   }, [bootAttempt]);
-  // Kept for backwards-compatible source builds; none of these screens is reachable in local mode.
-  void ManualConnectionSetup;
-  void ConnectionSetup;
+  // Retained for source compatibility; packaged setup is handled by the local host.
   void OwnerSetup;
-  void ConnectionSettings;
   if (bootState === "starting")
     return (
       <Centered
         title="جارٍ تجهيز نبتة"
-        subtitle="يتم فتح بيانات المتجر المحلية لأول مرة."
+        subtitle="يتم فتح قاعدة بيانات المتجر المحفوظة على هذا الجهاز دون الحاجة إلى الإنترنت."
       >
         <div className="connection-discovery">
           <div className="spinner" />
@@ -11957,7 +11283,7 @@ export function App(): ReactNode {
     return (
       <Centered
         title="تعذر تشغيل بيانات نبتة"
-        subtitle="لم يتم فتح البيانات المحلية بعد."
+        subtitle="لم يتم فتح البيانات المحلية بعد. لا تحذف النسخة أو تنشئ حسابًا جديدًا لمعالجة الخطأ."
       >
         <div className="connection-discovery">
           <p className="error">{bootError}</p>
@@ -11975,7 +11301,7 @@ export function App(): ReactNode {
           >
             {recoveryBusy ? "جارٍ الاستعادة…" : "استعادة نسخة احتياطية وتشغيل"}
           </button>
-          <p className="muted">يتم فحص النسخة أولًا، والاحتفاظ بالبيانات الحالية في مجلد منفصل.</p>
+          <p className="muted">استعد نسخة موثوقة من هذا المتجر فقط. يتم فحصها أولًا، والاحتفاظ بالبيانات الحالية في مجلد منفصل. إذا كان هذا الكاشير متصلًا سابقًا بجهاز رئيسي، استخرج النسخة من الجهاز الرئيسي؛ لا تبدأ بقاعدة بيانات فارغة.</p>
         </div>
       </Centered>
     );

@@ -1,75 +1,26 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, session, shell } from "electron";
 import type { MessageBoxOptions, OpenDialogOptions, SaveDialogOptions } from "electron";
-import { appendFile, readFile, writeFile, mkdir, readdir, stat } from "node:fs/promises";
+import { appendFile, readFile, writeFile, mkdir, readdir, stat, rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { lookup } from "node:dns/promises";
 import { dirname, extname, resolve, sep } from "node:path";
 import { deflateRawSync } from "node:zlib";
-import dgram from "node:dgram";
-import os from "node:os";
 import { pathToFileURL } from "node:url";
 import { SerialPort } from "serialport";
 import bwipjs from "bwip-js";
-import electronUpdater from "electron-updater";
-import { barcodeSchema, hardwareSettingsSchema, ipcRequestSchema, type ComprehensiveReportResponse, type DeliveryOrderPrintRequest, type DiscoveredServer, type HardwareSettings, type InventoryExcelExportResponse, type InventoryPeriodicExcelExportResponse, type InvoiceDetailResponse, type IpcRequest, type PartnerListDocumentRequest, type ProductExcelExportResponse, type ProductLabelBatchPrintRequest, type ProductLabelPrintRequest, type PurchaseReceiptPrintRequest, type ReceiptPrintRequest, type ReorderListDocumentRequest, type ReportPdfExportRequest, type ShiftHistoryExcelExportResponse } from "@nabta/contracts";
+import { barcodeSchema, hardwareSettingsSchema, ipcRequestSchema, type ComprehensiveReportResponse, type DeliveryOrderPrintRequest, type HardwareSettings, type InventoryExcelExportResponse, type InventoryPeriodicExcelExportResponse, type InvoiceDetailResponse, type IpcRequest, type PartnerListDocumentRequest, type ProductExcelExportResponse, type ProductLabelBatchPrintRequest, type ProductLabelPrintRequest, type PurchaseReceiptPrintRequest, type ReceiptPrintRequest, type ReorderListDocumentRequest, type ReportPdfExportRequest, type ShiftHistoryExcelExportResponse } from "@nabta/contracts";
 import { createComprehensiveReportWorkbook, createExpiryWorkbook, createInventoryPeriodicWorkbook, createInventoryWorkbook, createProductsWorkbook, createProductSyncWorkbook, createShiftsWorkbook, productSyncWorkbookToCsv, type ExpiryWorkbookData } from "./workbooks.js";
 import { createLabelLayout, createLabelRasterHtml, createTsplGapCalibrationJob, createTsplNativeBarcodeJob, createTsplRasterJob, encodeXp233bTsplBitmap, type LabelPrinterProfile } from "./printing/label-engine.js";
 import { deliveryOrderHtml, formatQtyForReceipt, purchaseReceiptThermalHtml, receiptHtml } from "./printing/receipt-engine.js";
 import { WindowsRawSpooler } from "./printing/raw-spooler.js";
 
-interface DesktopConfig {
-  serverUrl: string;
-  terminalId?: string;
-  certificateFingerprint: string;
-  deviceMode?: "PRIMARY" | "SECONDARY";
-  terminalRelayKey?: string;
-}
+import { LOCAL_SERVER_PORT, LOCAL_SERVER_URL, resolveLocalConnection, type DesktopConfig } from "./local-connection.js";
 
-interface CloudflareConnection {
-  enabled: boolean;
-  autoStart: boolean;
-  tunnelToken?: string | undefined;
-  commerceSharedSecret?: string | undefined;
-  terminalRelaySharedSecret?: string | undefined;
-  terminalRelayUrl?: string | undefined;
-  publicApiUrl?: string | undefined;
-  cloudCoreUrl?: string | undefined;
-  cloudStoreId?: string | undefined;
-  cloudMigrationKey?: string | undefined;
-  cloudMigrationId?: string | undefined;
-  cloudMigrationState?: "PENDING" | "IMPORTED" | undefined;
-}
-
-interface CloudflareConnectionView {
-  enabled: boolean;
-  autoStart: boolean;
-  configured: boolean;
-  tunnelTokenConfigured: boolean;
-  commerceSecretConfigured: boolean;
-  terminalRelaySecretConfigured: boolean;
-  terminalRelayUrl: string;
-  cloudflaredBundled: boolean;
-  publicApiUrl: string;
-  cloudCoreUrl: string;
-  cloudStoreConfigured: boolean;
-  cloudMigrationState: "NOT_STARTED" | "PENDING" | "IMPORTED";
-  running: boolean;
-}
-
-type CloudMigrationProgress = {
-  phase: "CHECKING_DNS" | "CHECKING_CLOUD" | "CREATING_STORE" | "PREPARING" | "STARTING" | "UPLOADING" | "VERIFYING" | "PROTECTING_ACCOUNT" | "COMPLETE";
-  percent: number;
-  messageAr: string;
-  completedChunks?: number;
-  totalChunks?: number;
-};
-
-const LOCAL_SERVER_PORT = 17443;
-const LOCAL_SERVER_URL = `http://127.0.0.1:${LOCAL_SERVER_PORT}`;
-const DEFAULT_CLOUD_CORE_URL = "https://nabta-cloud-core.mahmoudnabih989.workers.dev";
-const LEGACY_LOCAL_TERMINAL_ID = "00000000-0000-4000-8000-000000000003";
+let localRecoveryRequired = false;
+let quittingAfterHostStopped = false;
+let hostInstanceId: string | null = null;
+let requireExistingData = false;
 const DEFAULT_HARDWARE_SETTINGS: HardwareSettings = hardwareSettingsSchema.parse({});
 
 let mainWindow: BrowserWindow | null = null;
@@ -88,15 +39,8 @@ let localHostWasReady = false;
 let localHostRecoveryAttempts = 0;
 let appIsQuitting = false;
 let pendingLocalRecoveryArchive: string | null = null;
-let cloudflareTunnelProcess: ReturnType<typeof spawn> | null = null;
-let cloudflareTunnelRetryTimer: ReturnType<typeof setTimeout> | null = null;
-let cloudflareTunnelRetryDelayMs = 5_000;
-let cloudReconciliationTimer: ReturnType<typeof setInterval> | null = null;
 let mobilePrintQueueTimer: ReturnType<typeof setInterval> | null = null;
 let mobilePrintQueueBusy = false;
-let cloudMigrationInFlight = false;
-const { autoUpdater } = electronUpdater;
-let updateCheckStarted = false;
 
 // The local data host is an Electron child process in packaged builds. It must
 // never share Chromium's profile/cache with the visible POS window: Windows
@@ -129,7 +73,6 @@ function localRuntimeRoot(): string | null {
 }
 
 function localDataRoot(): string { return resolve(app.getPath("userData"), "local-data"); }
-function cloudflareConnectionPath(): string { return resolve(localDataRoot(), "runtime", "cloudflare-connection.json"); }
 function desktopDiagnosticLogPath(): string { return resolve(app.getPath("userData"), "startup-diagnostics.log"); }
 
 /**
@@ -150,211 +93,6 @@ async function recordStartupDiagnostic(scope: string, cause: unknown): Promise<v
   } catch {
     // Diagnostics are strictly best-effort and must never block POS startup.
   }
-}
-
-function bundledCloudflaredPath(): string | null {
-  const candidates = [
-    resolve(process.resourcesPath, "cloudflared", "cloudflared.exe"),
-    resolve(process.resourcesPath, "app.asar.unpacked", "cloudflared", "cloudflared.exe"),
-    resolve(import.meta.dirname, "../build/cloudflared/cloudflared.exe"),
-  ];
-  return candidates.find((candidate) => existsSync(candidate)) ?? null;
-}
-
-function defaultCloudflareConnection(): CloudflareConnection {
-  return { enabled: false, autoStart: false, publicApiUrl: "", cloudCoreUrl: "" };
-}
-
-async function readCloudflareConnection(): Promise<CloudflareConnection> {
-  try {
-    const value = JSON.parse((await readFile(cloudflareConnectionPath(), "utf8")).replace(/^\uFEFF/, "")) as Partial<CloudflareConnection>;
-    return {
-      enabled: value.enabled === true,
-      autoStart: value.autoStart === true,
-      ...(typeof value.tunnelToken === "string" ? { tunnelToken: value.tunnelToken } : {}),
-      ...(typeof value.commerceSharedSecret === "string" ? { commerceSharedSecret: value.commerceSharedSecret } : {}),
-      ...(typeof value.terminalRelaySharedSecret === "string" ? { terminalRelaySharedSecret: value.terminalRelaySharedSecret } : {}),
-      terminalRelayUrl: typeof value.terminalRelayUrl === "string" ? value.terminalRelayUrl : "",
-      publicApiUrl: typeof value.publicApiUrl === "string" ? value.publicApiUrl : "",
-      cloudCoreUrl: typeof value.cloudCoreUrl === "string" ? value.cloudCoreUrl : "",
-      ...(typeof value.cloudStoreId === "string" ? { cloudStoreId: value.cloudStoreId } : {}),
-      ...(typeof value.cloudMigrationKey === "string" ? { cloudMigrationKey: value.cloudMigrationKey } : {}),
-      ...(typeof value.cloudMigrationId === "string" ? { cloudMigrationId: value.cloudMigrationId } : {}),
-      ...(value.cloudMigrationState === "PENDING" || value.cloudMigrationState === "IMPORTED" ? { cloudMigrationState: value.cloudMigrationState } : {}),
-    };
-  } catch {
-    return defaultCloudflareConnection();
-  }
-}
-
-function cloudflareConnectionView(value: CloudflareConnection): CloudflareConnectionView {
-  const cloudflaredBundled = Boolean(bundledCloudflaredPath());
-  const tunnelTokenConfigured = Boolean(value.tunnelToken && value.tunnelToken.length >= 32);
-  const commerceSecretConfigured = Boolean(value.commerceSharedSecret && value.commerceSharedSecret.length >= 32);
-  const terminalRelaySecretConfigured = Boolean(value.terminalRelaySharedSecret && value.terminalRelaySharedSecret.length >= 32);
-  return {
-    enabled: value.enabled,
-    autoStart: value.autoStart,
-    configured: value.enabled && tunnelTokenConfigured && commerceSecretConfigured && cloudflaredBundled,
-    tunnelTokenConfigured,
-    commerceSecretConfigured,
-    terminalRelaySecretConfigured,
-    terminalRelayUrl: value.terminalRelayUrl ?? "",
-    cloudflaredBundled,
-    publicApiUrl: value.publicApiUrl ?? "",
-    cloudCoreUrl: value.cloudCoreUrl || DEFAULT_CLOUD_CORE_URL,
-    cloudStoreConfigured: Boolean(value.cloudCoreUrl && value.cloudStoreId && value.cloudMigrationKey),
-    cloudMigrationState: value.cloudMigrationState ?? (value.cloudStoreId && value.cloudMigrationKey ? "PENDING" : "NOT_STARTED"),
-    running: Boolean(cloudflareTunnelProcess && !cloudflareTunnelProcess.killed),
-  };
-}
-
-async function saveCloudflareConnection(update: {
-  enabled: boolean;
-  autoStart: boolean;
-  tunnelToken?: string | undefined;
-  commerceSharedSecret?: string | undefined;
-  terminalRelaySharedSecret?: string | undefined;
-  terminalRelayUrl?: string | undefined;
-  publicApiUrl?: string | undefined;
-  cloudCoreUrl?: string | undefined;
-  cloudStoreId?: string | undefined;
-  cloudMigrationKey?: string | undefined;
-  cloudMigrationId?: string | undefined;
-  cloudMigrationState?: "PENDING" | "IMPORTED" | undefined;
-}): Promise<CloudflareConnection> {
-  const current = await readCloudflareConnection();
-  const next: CloudflareConnection = {
-    enabled: update.enabled,
-    autoStart: update.autoStart,
-    tunnelToken: update.tunnelToken?.trim() || current.tunnelToken,
-    commerceSharedSecret: update.commerceSharedSecret?.trim() || current.commerceSharedSecret,
-    terminalRelaySharedSecret: update.terminalRelaySharedSecret?.trim() || current.terminalRelaySharedSecret,
-    terminalRelayUrl: update.terminalRelayUrl?.trim() ?? current.terminalRelayUrl ?? "",
-    publicApiUrl: update.publicApiUrl?.trim() ?? current.publicApiUrl ?? "",
-    cloudCoreUrl: update.cloudCoreUrl?.trim() ?? current.cloudCoreUrl ?? "",
-    cloudStoreId: update.cloudStoreId?.trim() || current.cloudStoreId,
-    cloudMigrationKey: update.cloudMigrationKey?.trim() || current.cloudMigrationKey,
-    cloudMigrationId: update.cloudMigrationId?.trim() || current.cloudMigrationId,
-    cloudMigrationState: update.cloudMigrationState ?? current.cloudMigrationState,
-  };
-  if (next.enabled && (!next.tunnelToken || next.tunnelToken.length < 32 || !next.commerceSharedSecret || next.commerceSharedSecret.length < 32)) {
-    throw { code: "CLOUDFLARE_CONNECTION_INCOMPLETE", messageAr: "فعّل الاتصال بعد إدخال رمز النفق ومفتاح تطبيق العملاء بطول صحيح." };
-  }
-  await mkdir(dirname(cloudflareConnectionPath()), { recursive: true });
-  await writeFile(cloudflareConnectionPath(), JSON.stringify(next, null, 2), { encoding: "utf8", mode: 0o600 });
-  return next;
-}
-
-async function stopCloudflareTunnel(): Promise<void> {
-  if (cloudflareTunnelRetryTimer) clearTimeout(cloudflareTunnelRetryTimer);
-  cloudflareTunnelRetryTimer = null;
-  cloudflareTunnelRetryDelayMs = 5_000;
-  const current = cloudflareTunnelProcess;
-  cloudflareTunnelProcess = null;
-  if (current && !current.killed) current.kill();
-}
-
-/**
- * Cloudflare is an optional remote path.  In particular, a lost Internet
- * connection must never take down the local PGlite host, delay a sale, or
- * make the visible desktop wait.  Retry the tunnel independently and with a
- * bounded backoff; the next successful connection resets the delay.
- */
-function scheduleCloudflareTunnelRetry(): void {
-  if (appIsQuitting || cloudflareTunnelRetryTimer || process.env.NODE_ENV === "test") return;
-  const delay = cloudflareTunnelRetryDelayMs;
-  cloudflareTunnelRetryDelayMs = Math.min(cloudflareTunnelRetryDelayMs * 2, 5 * 60_000);
-  cloudflareTunnelRetryTimer = setTimeout(() => {
-    cloudflareTunnelRetryTimer = null;
-    void startCloudflareTunnel().catch((error) => {
-      console.error("[nabta-cloudflare] background tunnel retry failed", error);
-      scheduleCloudflareTunnelRetry();
-    });
-  }, delay);
-  cloudflareTunnelRetryTimer.unref();
-}
-
-async function startCloudflareTunnel(restart = false): Promise<CloudflareConnectionView> {
-  if (process.env.NODE_ENV === "test") return cloudflareConnectionView(await readCloudflareConnection());
-  if (restart) await stopCloudflareTunnel();
-  const connection = await readCloudflareConnection();
-  const view = cloudflareConnectionView(connection);
-  if (!connection.enabled || !connection.tunnelToken || !view.cloudflaredBundled) return view;
-  if (cloudflareTunnelProcess && !cloudflareTunnelProcess.killed) return cloudflareConnectionView(connection);
-  const executable = bundledCloudflaredPath();
-  if (!executable) return view;
-  const child = spawn(executable, ["tunnel", "run", "--token", connection.tunnelToken], { windowsHide: true, stdio: "ignore" });
-  cloudflareTunnelProcess = child;
-  child.once("error", (error) => {
-    console.error("[nabta-cloudflare] tunnel start failed", error);
-    if (cloudflareTunnelProcess === child) cloudflareTunnelProcess = null;
-    scheduleCloudflareTunnelRetry();
-  });
-  child.once("exit", (code) => {
-    if (cloudflareTunnelProcess === child) cloudflareTunnelProcess = null;
-    if (code && code !== 0) console.error(`[nabta-cloudflare] tunnel exited with ${code}`);
-    if (!appIsQuitting) scheduleCloudflareTunnelRetry();
-  });
-  cloudflareTunnelRetryDelayMs = 5_000;
-  return cloudflareConnectionView(connection);
-}
-
-function showUpdateMessage(options: MessageBoxOptions) {
-  return mainWindow ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options);
-}
-
-/**
- * Release artifacts are served from the public GitHub Releases feed embedded
- * by electron-builder.  Updates are deliberately opt-in: a cashier is never
- * interrupted mid-sale and the installed application never contains a token.
- */
-function enableReleaseUpdates(): void {
-  if (!app.isPackaged || process.env.NODE_ENV === "test" || updateCheckStarted) return;
-  updateCheckStarted = true;
-  autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = false;
-  autoUpdater.on("error", (error) => console.error("[nabta-updater] update check failed", error));
-  autoUpdater.on("update-available", async (info) => {
-    const response = await showUpdateMessage({
-      type: "info",
-      title: "تحديث نبتة متاح",
-      message: `يتوفر الإصدار ${info.version} من نبتة.`,
-      detail: "يمكن تنزيله الآن، وسيظل البرنامج يعمل حتى تختار إعادة التشغيل للتثبيت.",
-      buttons: ["تنزيل التحديث", "لاحقًا"],
-      defaultId: 0,
-      cancelId: 1,
-      noLink: true,
-    });
-    if (response.response === 0) {
-      try {
-        await autoUpdater.downloadUpdate();
-      } catch (error) {
-        console.error("[nabta-updater] update download failed", error);
-        await showUpdateMessage({
-          type: "error",
-          title: "تعذر تنزيل التحديث",
-          message: "تعذر تنزيل التحديث الآن. تحقق من اتصال الإنترنت وحاول عند تشغيل البرنامج لاحقًا.",
-        });
-      }
-    }
-  });
-  autoUpdater.on("update-downloaded", async (info) => {
-    const response = await showUpdateMessage({
-      type: "info",
-      title: "التحديث جاهز للتثبيت",
-      message: `تم تنزيل الإصدار ${info.version}.`,
-      detail: "سيغلق نبتة ويُعاد تشغيله للتثبيت. بيانات المتجر وقاعدة البيانات المحلية تبقى محفوظة.",
-      buttons: ["إعادة التشغيل والتثبيت", "عند الإغلاق لاحقًا"],
-      defaultId: 0,
-      cancelId: 1,
-      noLink: true,
-    });
-    if (response.response === 0) autoUpdater.quitAndInstall(false, true);
-  });
-  setTimeout(() => {
-    void autoUpdater.checkForUpdates().catch((error) => console.error("[nabta-updater] update check failed", error));
-  }, 15_000);
 }
 
 /**
@@ -500,34 +238,25 @@ async function configureSerialScanner(settings: HardwareSettings): Promise<void>
 
 async function loadDesktopConfig(): Promise<DesktopConfig> {
   if (process.env.NODE_ENV === "test") return { serverUrl: "http://127.0.0.1:7443", certificateFingerprint: "" };
-  // Each installation receives exactly one terminal identity.  It is stored in
-  // userData (outside the app bundle), so updates keep the same local till.
-  try {
-    const saved = JSON.parse(await readFile(configPath(), "utf8")) as Partial<DesktopConfig>;
-    if (typeof saved.terminalId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(saved.terminalId)) {
-      if (saved.deviceMode === "SECONDARY" && typeof saved.serverUrl === "string" && /^https:\/\//i.test(saved.serverUrl) && typeof saved.terminalRelayKey === "string" && saved.terminalRelayKey.length >= 32) {
-        return { serverUrl: saved.serverUrl, terminalId: saved.terminalId, certificateFingerprint: saved.certificateFingerprint ?? "", deviceMode: "SECONDARY", terminalRelayKey: saved.terminalRelayKey };
-      }
-      return { serverUrl: LOCAL_SERVER_URL, terminalId: saved.terminalId, certificateFingerprint: "", deviceMode: "PRIMARY" };
-    }
-  } catch {
-    // A first installation has no local identity file yet.
-  }
-  // Keep an existing installation on its old identity.  Fresh installations
-  // have no local database yet and receive a newly generated UUID instead.
-  const existingLocalData = existsSync(resolve(app.getPath("userData"), "local-data", "pglite"));
-  const created: DesktopConfig = {
-    serverUrl: LOCAL_SERVER_URL,
-    terminalId: existingLocalData ? LEGACY_LOCAL_TERMINAL_ID : randomUUID(),
-    certificateFingerprint: "", deviceMode: "PRIMARY",
-  };
-  await saveDesktopConfig(created);
-  return created;
+  const hasConfig = existsSync(configPath());
+  const hasLocalData = existsSync(resolve(localDataRoot(), "pglite", "PG_VERSION"));
+  let previous: unknown;
+  try { previous = JSON.parse((await readFile(configPath(), "utf8")).replace(/^\uFEFF/, "")); }
+  catch { /* Preserve the original file if it cannot be parsed. */ }
+  const decision = resolveLocalConnection(previous, hasConfig, hasLocalData, randomUUID());
+  localRecoveryRequired = decision.recoveryRequired;
+  requireExistingData = decision.requireExistingData;
+  // The existing connection file may be the only record of the previous
+  // primary. Leave it intact until recovery has actually succeeded.
+  if (!hasConfig && !localRecoveryRequired) await saveDesktopConfig(decision.config);
+  return decision.config;
 }
 
 async function saveDesktopConfig(value: DesktopConfig): Promise<void> {
   await mkdir(dirname(configPath()), { recursive: true });
-  await writeFile(configPath(), JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
+  const temporary = `${configPath()}.${randomUUID()}.tmp`;
+  await writeFile(temporary, JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600, flag: "wx" });
+  await rename(temporary, configPath());
   desktopConfig = value;
 }
 
@@ -535,37 +264,38 @@ async function startLocalEmbeddedServer(): Promise<void> {
   if (hostStartPromise) return hostStartPromise;
   hostStartPromise = (async () => {
     if (process.env.NODE_ENV === "test" || hostProcessStarted) return;
-    if (desktopConfig?.deviceMode === "SECONDARY") {
-      try {
-        const response = await net.fetch(new URL("/v1/health", desktopConfig.serverUrl).toString(), { headers: { "X-Nabta-Terminal-Key": desktopConfig.terminalRelayKey ?? "" } });
-        if (!response.ok) throw new Error("remote health failed");
-        return;
-      } catch {
-        throw { code: "REMOTE_PRIMARY_UNAVAILABLE", messageAr: "تعذر الاتصال بالجهاز الرئيسي عبر Cloudflare. تأكد أن الجهاز الرئيسي ونفق Cloudflare يعملان." };
-      }
+    if (localRecoveryRequired && !pendingLocalRecoveryArchive) {
+      throw { code: "LOCAL_RECOVERY_REQUIRED", messageAr: "هذا التثبيت كان متصلاً ببيانات خارجية أو أن قاعدة البيانات المحلية مفقودة. لم يتم إنشاء متجر فارغ. استعد أحدث نسخة احتياطية كاملة من الجهاز الرئيسي." };
     }
+    // Never attach to a listener left over by another installation/profile.
+    try {
+      await net.fetch(`${LOCAL_SERVER_URL}/v1/health`, { signal: AbortSignal.timeout(2000), redirect: "error" });
+      throw { code: "LOCAL_PORT_BUSY", messageAr: "يوجد خادم آخر على منفذ نبتة. أغلق جميع نسخ نبتة ثم أعد تشغيل الكمبيوتر، دون حذف أي بيانات." };
+    } catch (cause) {
+      if ((cause as { code?: string })?.code === "LOCAL_PORT_BUSY") throw cause;
+    }
+    const instanceId = randomUUID();
+    hostInstanceId = instanceId;
     const healthy = async (): Promise<boolean> => {
-      try { return (await net.fetch(`${LOCAL_SERVER_URL}/v1/health`)).ok; }
-      catch { return false; }
+      try {
+        const response = await net.fetch(`${LOCAL_SERVER_URL}/v1/health`, { signal: AbortSignal.timeout(2000), redirect: "error" });
+        if (!response.ok) return false;
+        const result = await response.json() as { localHostInstanceId?: string };
+        return result.localHostInstanceId === instanceId;
+      } catch { return false; }
     };
-    if (await healthy()) {
-      localHostWasReady = true;
-      localHostRecoveryAttempts = 0;
-      return;
-    }
     if (!desktopConfig?.terminalId) throw { code: "LOCAL_TERMINAL_UNAVAILABLE", messageAr: "تعذر إنشاء معرّف نقطة البيع المحلي. أعد تشغيل البرنامج." };
     if (!localRuntimeRoot()) {
       throw { code: "LOCAL_RUNTIME_MISSING", messageAr: "ملفات بيانات نبتة غير مكتملة. أعد تثبيت البرنامج." };
     }
-    const cloudflare = await readCloudflareConnection();
     let startupFailure: Error | null = null;
     let recentServerError = "";
     const recoveryArchive = pendingLocalRecoveryArchive;
     const child = spawn(process.execPath, ["--run-server"], {
-      detached: true,
+      detached: false,
       // The renderer must not depend on a console window. Retain only a
       // short tail of stderr so a failed bundled runtime can be diagnosed.
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
       windowsHide: true,
       env: {
         ...process.env,
@@ -577,14 +307,15 @@ async function startLocalEmbeddedServer(): Promise<void> {
         NABTA_LOCAL_DATA_DIR: resolve(app.getPath("userData"), "local-data"),
         NABTA_LOCAL_TERMINAL_ID: desktopConfig.terminalId,
         NABTA_LOCAL_PORT: String(LOCAL_SERVER_PORT),
+        NABTA_LOCAL_HOST_INSTANCE_ID: instanceId,
+        NABTA_LOCAL_PARENT_PID: String(process.pid),
         ...(recoveryArchive ? { NABTA_RECOVERY_ARCHIVE: recoveryArchive } : {}),
-        ...(cloudflare.terminalRelaySharedSecret ? { TERMINAL_RELAY_SHARED_SECRET: cloudflare.terminalRelaySharedSecret } : {}),
+        NABTA_REQUIRE_EXISTING_DATA: requireExistingData ? "1" : "0",
         // This is deliberately outside the application and live database directories.
         // The owner can copy the resulting archives to an encrypted external drive.
         BACKUP_DIR: resolve(app.getPath("documents"), "Nabta Backups"),
       },
     });
-    child.unref();
     localHostProcess = child;
     hostProcessStarted = true;
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -619,18 +350,17 @@ async function startLocalEmbeddedServer(): Promise<void> {
         }, 1_500).unref();
       }
     });
-    const deadline = Date.now() + 20_000;
+    const deadline = Date.now() + 120_000;
     while (Date.now() < deadline) {
       if (await healthy()) {
         if (recoveryArchive && pendingLocalRecoveryArchive === recoveryArchive) pendingLocalRecoveryArchive = null;
         localHostWasReady = true;
-        localHostRecoveryAttempts = 0;
-        // The POS is ready as soon as its local host is ready.  Do not tie
-        // the cashier to DNS, the Internet, or Cloudflare tunnel startup.
-        void startCloudflareTunnel().catch((error) => {
-          console.error("[nabta-cloudflare] optional tunnel start deferred", error);
-          scheduleCloudflareTunnelRetry();
-        });
+        if (desktopConfig) {
+          const { localInitializationPending: _pending, ...readyConfig } = desktopConfig;
+          await saveDesktopConfig(readyConfig);
+        }
+        localRecoveryRequired = false;
+        requireExistingData = true;
         return;
       }
       if (startupFailure) {
@@ -642,22 +372,36 @@ async function startLocalEmbeddedServer(): Promise<void> {
       }
       await new Promise<void>((done) => setTimeout(done, 250));
     }
-    hostProcessStarted = false;
+    await stopLocalHost();
     throw { code: "LOCAL_DATA_START_FAILED", messageAr: "تعذر تجهيز بيانات نبتة المحلية. أغلق البرنامج ثم افتحه مرة أخرى." };
   })();
   try { await hostStartPromise; }
   catch (error) { hostStartPromise = null; throw error; }
 }
 
-async function restartLocalEmbeddedServer(): Promise<void> {
-  if (desktopConfig?.deviceMode === "SECONDARY") return;
+async function stopLocalHost(): Promise<void> {
   const current = localHostProcess;
   localHostProcess = null;
   hostProcessStarted = false;
   localHostWasReady = false;
   hostStartPromise = null;
-  if (current && !current.killed) current.kill();
-  await new Promise<void>((resolve) => setTimeout(resolve, 250));
+  hostInstanceId = null;
+  if (!current || current.exitCode !== null || current.signalCode !== null) return;
+  // Closing/restoring a live database must wait for the server to close it.
+  await new Promise<void>((resolve, reject) => {
+    const timeout = setTimeout(() => reject(new Error("Local database is still closing; please wait and retry.")), 60_000);
+    current.once("exit", () => { clearTimeout(timeout); resolve(); });
+    try {
+      if (current.connected) current.send({ type: "nabta:shutdown" }, (error) => {
+        if (error && current.connected) current.disconnect();
+      });
+      else { clearTimeout(timeout); reject(new Error("Local host channel unavailable; close Nabta and retry.")); }
+    } catch (error) { clearTimeout(timeout); reject(error); }
+  });
+}
+
+async function restartLocalEmbeddedServer(): Promise<void> {
+  await stopLocalHost();
   await startLocalEmbeddedServer();
 }
 
@@ -852,53 +596,6 @@ function apiPath(request: IpcRequest): { method: "GET" | "POST" | "PUT" | "DELET
     case "multi-terminal.join":
     case "multi-terminal.primary.enable": throw new Error("config operation is local");
   }
-}
-
-function localBroadcastAddresses(): string[] {
-  const addresses = new Set(["255.255.255.255", "127.0.0.1"]);
-  for (const interfaces of Object.values(os.networkInterfaces())) {
-    for (const item of interfaces ?? []) {
-      if (item.family !== "IPv4" || item.internal || !item.netmask) continue;
-      const ip = item.address.split(".").map(Number);
-      const mask = item.netmask.split(".").map(Number);
-      const broadcast = ip.map((part, index) => (part & mask[index]!) | (255 ^ mask[index]!)).join(".");
-      addresses.add(broadcast);
-    }
-  }
-  return [...addresses];
-}
-
-async function discoverServers(): Promise<DiscoveredServer[]> {
-  const socket = dgram.createSocket("udp4");
-  const found = new Map<string, DiscoveredServer>();
-  const request = Buffer.from("NABTA_DISCOVER_V1", "utf8");
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => resolve(), 1_500);
-    socket.on("error", (error) => { clearTimeout(timer); reject(error); });
-    socket.on("message", (message, remote) => {
-      try {
-        const candidate = JSON.parse(message.toString("utf8")) as Partial<DiscoveredServer>;
-        if (candidate.protocol !== "NABTA_DISCOVER_V1" || typeof candidate.apiPort !== "number" || !Number.isInteger(candidate.apiPort)) return;
-        const apiPort = candidate.apiPort;
-        const host = remote.address;
-        const tls = candidate.tls === true;
-        const localDevelopment = process.env.NODE_ENV !== "production" && ["127.0.0.1", "localhost"].includes(host);
-        if (!tls && !localDevelopment) return;
-        const serverUrl = `${tls ? "https" : "http"}://${host}:${apiPort}`;
-        found.set(`${host}:${apiPort}`, {
-          protocol: "NABTA_DISCOVER_V1", name: candidate.name ?? "نبتة", host, apiPort,
-          tls, ...(candidate.certificateFingerprint ? { certificateFingerprint: candidate.certificateFingerprint } : {}), serverUrl,
-        });
-      } catch { /* Ignore malformed UDP advertisements. */ }
-    });
-    socket.bind(0, "0.0.0.0", () => {
-      try {
-        socket.setBroadcast(true);
-        for (const address of localBroadcastAddresses()) socket.send(request, 47620, address);
-      } catch (error) { clearTimeout(timer); reject(error); }
-    });
-  }).finally(() => { try { socket.close(); } catch { /* already closed */ } });
-  return [...found.values()];
 }
 
 function escapeSpreadsheetXml(value: string): string {
@@ -1106,185 +803,23 @@ async function exportComprehensiveReportXlsx(data: ComprehensiveReportResponse):
 type ApiRoute = ReturnType<typeof apiPath>;
 
 async function callApiRoute(route: ApiRoute, responseType: "json" | "text" = "json"): Promise<unknown> {
-  if (!desktopConfig) throw { code: "SERVER_NOT_CONFIGURED", messageAr: "أدخل عنوان خادم المتجر أولًا" };
-  const url = new URL(route.path, desktopConfig.serverUrl).toString();
+  if (!desktopConfig || localRecoveryRequired) throw { code: "LOCAL_RECOVERY_REQUIRED", messageAr: "يجب تشغيل البيانات المحلية أو استعادة نسخة احتياطية كاملة أولًا." };
+  if (process.env.NODE_ENV !== "test" && (!localHostWasReady || !hostInstanceId)) throw { code: "LOCAL_DATA_UNAVAILABLE", messageAr: "خادم نبتة المحلي غير جاهز. أعد المحاولة." };
+  const target = new URL(route.path, desktopConfig.serverUrl);
+  if (target.origin !== LOCAL_SERVER_URL && !(process.env.NODE_ENV === "test" && target.origin === "http://127.0.0.1:7443")) throw new Error("Non-local request blocked");
+  const url = target.toString();
   const headers: Record<string, string> = { Accept: "application/json", ...route.headers };
-  if (desktopConfig.deviceMode === "SECONDARY" && desktopConfig.terminalRelayKey) headers["X-Nabta-Terminal-Key"] = desktopConfig.terminalRelayKey;
   if (route.body !== undefined) headers["Content-Type"] = "application/json";
   if (authToken) headers.Authorization = `Bearer ${authToken}`;
   let response: Response;
   try {
-    response = await net.fetch(url, { method: route.method, headers, ...(route.body !== undefined ? { body: JSON.stringify(route.body) } : {}) });
+    response = await net.fetch(url, { method: route.method, headers, redirect: "error", ...(route.body !== undefined ? { body: JSON.stringify(route.body) } : {}) });
   } catch {
     throw { code: "LOCAL_DATA_UNAVAILABLE", messageAr: "بيانات نبتة المحلية غير جاهزة. أغلق البرنامج ثم افتحه مرة أخرى." };
   }
   const data = response.status === 204 ? null : responseType === "text" ? await response.text() : await response.json().catch(() => null);
   if (!response.ok) throw data ?? { code: "SERVER_ERROR", messageAr: "رفض الخادم العملية" };
   return data;
-}
-
-type CloudMigrationManifestView = { migrationId: string; chunkCount: number; recordCount: number; backup: { id: string; sha256: string } };
-
-function reportCloudMigration(progress: CloudMigrationProgress): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send("nabta:cloud-migration-progress", progress);
-}
-
-function cloudFailureMessage(cause: unknown): string {
-  const code = cause && typeof cause === "object" && "code" in cause ? String((cause as { code?: unknown }).code ?? "") : "";
-  if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "تعذر العثور على عنوان نبتة السحابي عبر DNS. تحقق من الإنترنت أو DNS على الجهاز ثم أعد المحاولة.";
-  if (code === "ETIMEDOUT" || code === "ECONNRESET" || code === "ECONNREFUSED") return "تعذر الاتصال بخدمة نبتة السحابية في الوقت المحدد. تحقق من الإنترنت أو الحماية على الجهاز ثم أعد المحاولة.";
-  return "تعذر الوصول إلى خدمة نبتة السحابية. ستبقى النسخة المحلية سليمة ويمكن استكمال النقل لاحقًا.";
-}
-
-async function cloudFetch(url: string, init: Parameters<typeof net.fetch>[1]): Promise<Response> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20_000);
-  try {
-    return await net.fetch(url, { ...init, signal: controller.signal });
-  } catch (cause) {
-    throw { code: "CLOUD_UNAVAILABLE", messageAr: cloudFailureMessage(cause) };
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-async function verifyCloudCore(cloudUrl: string): Promise<string> {
-  let base: URL;
-  try {
-    base = new URL(cloudUrl);
-  } catch {
-    throw { code: "CLOUD_URL_INVALID", messageAr: "رابط نبتة السحابي غير صحيح." };
-  }
-  if (base.protocol !== "https:") throw { code: "CLOUD_URL_HTTPS_REQUIRED", messageAr: "رابط نبتة السحابي يجب أن يكون HTTPS." };
-  reportCloudMigration({ phase: "CHECKING_DNS", percent: 4, messageAr: "يتم التحقق من DNS للرابط السحابي…" });
-  try {
-    const addresses = await lookup(base.hostname, { all: true, verbatim: true });
-    if (addresses.length === 0) throw new Error("no addresses");
-  } catch {
-    throw { code: "CLOUD_DNS_UNAVAILABLE", messageAr: "تعذر العثور على رابط نبتة السحابي عبر DNS. تحقق من اتصال الإنترنت وDNS على الجهاز ثم أعد المحاولة." };
-  }
-  reportCloudMigration({ phase: "CHECKING_CLOUD", percent: 8, messageAr: "يتم اختبار الوصول الآمن إلى نبتة السحابية…" });
-  const response = await cloudFetch(new URL("/v1/cloud/health", base).toString(), { method: "GET", headers: { Accept: "application/json" } });
-  const health = await response.json().catch(() => null) as { status?: unknown } | null;
-  if (!response.ok || health?.status !== "ok") throw { code: "CLOUD_HEALTH_FAILED", messageAr: "الرابط السحابي استجاب لكن خدمة نبتة غير جاهزة. تحقق من Worker ثم أعد المحاولة." };
-  return base.toString().replace(/\/$/, "");
-}
-
-async function localCloudMigrationRequest(path: string, method: "GET" | "POST", body?: unknown): Promise<unknown> {
-  if (!desktopConfig || desktopConfig.deviceMode === "SECONDARY" || desktopConfig.serverUrl !== LOCAL_SERVER_URL) {
-    throw { code: "CLOUD_MIGRATION_SOURCE_DEVICE_REQUIRED", messageAr: "نفّذ نقل البيانات من جهاز نبتة الذي يحتوي على قاعدة البيانات الأصلية فقط." };
-  }
-  if (!authToken) throw { code: "AUTH_REQUIRED", messageAr: "سجّل الدخول بحساب المالك قبل نقل البيانات." };
-  const response = await net.fetch(new URL(path, LOCAL_SERVER_URL).toString(), {
-    method,
-    headers: { Accept: "application/json", Authorization: `Bearer ${authToken}`, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  }).catch(() => { throw { code: "LOCAL_DATA_UNAVAILABLE", messageAr: "لا يمكن الوصول إلى بيانات نبتة المحلية على هذا الجهاز." }; });
-  const data = await response.json().catch(() => null);
-  if (!response.ok) throw data ?? { code: "CLOUD_MIGRATION_PREPARE_FAILED", messageAr: "تعذر تجهيز بيانات النقل." };
-  return data;
-}
-
-async function cloudMigrationRequest(cloudUrl: string, path: string, method: "GET" | "POST", key: string, body?: unknown): Promise<unknown> {
-  const base = new URL(cloudUrl);
-  if (base.protocol !== "https:") throw { code: "CLOUD_URL_HTTPS_REQUIRED", messageAr: "رابط نبتة السحابي يجب أن يكون HTTPS." };
-  const response = await cloudFetch(new URL(path, base).toString(), {
-    method,
-    headers: { Accept: "application/json", "X-Nabta-Cloud-Migration-Key": key, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const data = await response.json().catch(() => null);
-  if (!response.ok) throw data ?? { code: "CLOUD_MIGRATION_UPLOAD_FAILED", messageAr: "رفضت الخدمة السحابية دفعة نقل البيانات." };
-  return data;
-}
-
-type CloudExpiryMutation = {
-  eventId: string;
-  operation: "EXPIRY_REGISTERED";
-  actorUserId: string;
-  idempotencyKey: string;
-  payload: { productId: string; qtyMilli: number; expiresOn: string; lotCode?: string | null };
-};
-
-/**
- * Keeps the cloud terminal directory in sync with the terminal list embedded
- * in the verified migration snapshot.  It is safe to call repeatedly: the
- * directory performs an UPSERT for every terminal id.  This repairs older
- * imports that finished before the directory write was available, without
- * uploading or changing any sale, inventory, or local database data.
- */
-async function repairCloudTerminalDirectory(): Promise<void> {
-  if (!authToken || !desktopConfig || desktopConfig.deviceMode === "SECONDARY" || desktopConfig.serverUrl !== LOCAL_SERVER_URL) return;
-  const connection = await readCloudflareConnection();
-  if (!connection.cloudCoreUrl || !connection.cloudStoreId || !connection.cloudMigrationKey || connection.cloudMigrationState !== "IMPORTED") return;
-  await cloudMigrationRequest(
-    connection.cloudCoreUrl,
-    `/v1/cloud/stores/${connection.cloudStoreId}/terminals/register`,
-    "POST",
-    connection.cloudMigrationKey,
-    {},
-  );
-}
-
-/**
- * The cloud core deliberately queues only expiry reclassification while the
- * primary Windows device is offline.  Replaying to the normal local endpoint
- * retains all local stock checks and uses the original idempotency key before
- * the cloud event is acknowledged.  A failed replay remains queued safely.
- */
-async function reconcileCloudExpiryMutations(): Promise<void> {
-  if (!authToken || !desktopConfig || desktopConfig.deviceMode === "SECONDARY" || desktopConfig.serverUrl !== LOCAL_SERVER_URL) return;
-  const connection = await readCloudflareConnection();
-  if (!connection.cloudCoreUrl || !connection.cloudStoreId || !connection.cloudMigrationKey) return;
-  await repairCloudTerminalDirectory();
-  const base = `/v1/cloud/stores/${connection.cloudStoreId}/mutations`;
-  const pending = await cloudMigrationRequest(connection.cloudCoreUrl, `${base}/pending?after=0&limit=100`, "GET", connection.cloudMigrationKey) as { events?: unknown[]; hasMore?: boolean };
-  const events = (pending.events ?? []).filter((candidate): candidate is CloudExpiryMutation => {
-    if (!candidate || typeof candidate !== "object") return false;
-    const event = candidate as Record<string, unknown>;
-    const payload = event.payload as Record<string, unknown> | null;
-    return event.operation === "EXPIRY_REGISTERED" && typeof event.eventId === "string" && typeof event.actorUserId === "string"
-      && typeof event.idempotencyKey === "string" && Boolean(payload) && typeof payload?.productId === "string"
-      && typeof payload?.qtyMilli === "number" && typeof payload?.expiresOn === "string";
-  });
-  if (events.length === 0) return;
-  const appliedEventIds: string[] = [];
-  for (const event of events) {
-    try {
-      await callApiRoute({
-        method: "POST",
-        path: "/v1/stock-lots/expiry-registration",
-        body: event.payload,
-        headers: {
-          "Idempotency-Key": event.idempotencyKey,
-          "X-Nabta-Cloud-Event-Id": event.eventId,
-          "X-Nabta-Cloud-Actor-Id": event.actorUserId,
-        },
-      });
-      appliedEventIds.push(event.eventId);
-    } catch (error) {
-      // Do not acknowledge a partial batch. The cloud durable object keeps
-      // it for the next signed-in primary-device reconciliation.
-      console.error("[nabta-cloud] expiry reconciliation deferred", error);
-      break;
-    }
-  }
-  if (appliedEventIds.length > 0) {
-    await cloudMigrationRequest(connection.cloudCoreUrl, `${base}/ack`, "POST", connection.cloudMigrationKey, { eventIds: appliedEventIds });
-  }
-}
-
-function startCloudReconciliation(): void {
-  if (cloudReconciliationTimer || process.env.NODE_ENV === "test") return;
-  const run = () => void reconcileCloudExpiryMutations().catch((error) => console.error("[nabta-cloud] expiry reconciliation failed", error));
-  run();
-  cloudReconciliationTimer = setInterval(run, 60_000);
-}
-
-function stopCloudReconciliation(): void {
-  if (cloudReconciliationTimer) clearInterval(cloudReconciliationTimer);
-  cloudReconciliationTimer = null;
 }
 
 function purchasePrintRequestFromInvoice(invoice: InvoiceDetailResponse, storeName: string): PurchaseReceiptPrintRequest {
@@ -1405,86 +940,6 @@ function stopMobilePrintQueue(): void {
   mobilePrintQueueBusy = false;
 }
 
-async function runCloudMigration(input: { cloudUrl: string; bootstrapKey?: string | undefined; ownerUsername?: string | undefined; ownerCloudPassword?: string | undefined }): Promise<{ storeId: string; recordCount: number; chunkCount: number; status: "IMPORTED" }> {
-  if (!desktopConfig || desktopConfig.deviceMode === "SECONDARY" || desktopConfig.serverUrl !== LOCAL_SERVER_URL) {
-    throw { code: "CLOUD_MIGRATION_SOURCE_DEVICE_REQUIRED", messageAr: "التحديث يجب أن يُثبت ويُشغّل على جهاز نبتة المصدر، ثم تبدأ منه عملية النقل." };
-  }
-  if (cloudMigrationInFlight) throw { code: "CLOUD_MIGRATION_IN_PROGRESS", messageAr: "يوجد نقل بيانات سحابي جارٍ بالفعل." };
-  cloudMigrationInFlight = true;
-  try {
-  const connection = await readCloudflareConnection();
-  const cloudUrl = await verifyCloudCore(input.cloudUrl.trim());
-  let storeId = connection.cloudStoreId;
-  let migrationKey = connection.cloudMigrationKey;
-  // A fresh store (or an interrupted first transfer) needs a cloud account
-  // claim. A verified store can refresh its protected replica without asking
-  // the owner to change the password on every backup.
-  const requiresOwnerClaim = !storeId || !migrationKey || connection.cloudCoreUrl !== cloudUrl || connection.cloudMigrationState !== "IMPORTED";
-  if (requiresOwnerClaim && (!input.ownerUsername || !input.ownerCloudPassword)) {
-    throw { code: "CLOUD_OWNER_CREDENTIALS_REQUIRED", messageAr: "اكتب اسم مستخدم المالك وكلمة مرور سحابية عند التهيئة أو استكمال أول نقل فقط." };
-  }
-  if (!storeId || !migrationKey || connection.cloudCoreUrl !== cloudUrl) {
-    if (!input.bootstrapKey) throw { code: "CLOUD_BOOTSTRAP_KEY_REQUIRED", messageAr: "أدخل مفتاح تهيئة نبتة السحابية مرة واحدة لإنشاء مخزن هذا المتجر." };
-    reportCloudMigration({ phase: "CREATING_STORE", percent: 12, messageAr: "يتم إنشاء مخزن السحابة الآمن لهذا المتجر…" });
-    const bootstrap = await cloudFetch(new URL("/v1/cloud/stores/bootstrap", cloudUrl).toString(), {
-      method: "POST",
-      headers: { Accept: "application/json", "Content-Type": "application/json", "X-Nabta-Cloud-Bootstrap-Key": input.bootstrapKey },
-      body: "{}",
-    });
-    const data = await bootstrap.json().catch(() => null) as { storeId?: unknown; migrationKey?: unknown } | null;
-    if (!bootstrap.ok || typeof data?.storeId !== "string" || typeof data.migrationKey !== "string") throw data ?? { code: "CLOUD_BOOTSTRAP_FAILED", messageAr: "تعذر تهيئة مخزن المتجر في السحابة." };
-    storeId = data.storeId;
-    migrationKey = data.migrationKey;
-    // Persist the per-store key before any upload. If Windows or the network
-    // stops later, the same store can resume without creating another one.
-    await saveCloudflareConnection({ enabled: connection.enabled, autoStart: connection.autoStart, cloudCoreUrl: cloudUrl, cloudStoreId: storeId, cloudMigrationKey: migrationKey, cloudMigrationState: "PENDING" });
-  }
-  let manifest: CloudMigrationManifestView | null = null;
-  // Resume only an unfinished transfer. Once a transfer is verified, a new
-  // request must prepare a fresh local backup rather than silently uploading
-  // yesterday's manifest again.
-  if (connection.cloudMigrationState === "PENDING" && connection.cloudMigrationId && connection.cloudCoreUrl === cloudUrl) {
-    manifest = await localCloudMigrationRequest(`/v1/cloud-migration/${connection.cloudMigrationId}`, "GET").catch(() => null) as CloudMigrationManifestView | null;
-  }
-  if (!manifest) {
-    reportCloudMigration({ phase: "PREPARING", percent: 18, messageAr: "يتم إنشاء نسخة احتياطية محلية والتحقق منها قبل الرفع…" });
-    manifest = await localCloudMigrationRequest("/v1/cloud-migration/prepare", "POST", {}) as CloudMigrationManifestView;
-    await saveCloudflareConnection({ enabled: connection.enabled, autoStart: connection.autoStart, cloudCoreUrl: cloudUrl, cloudStoreId: storeId, cloudMigrationKey: migrationKey, cloudMigrationId: manifest.migrationId, cloudMigrationState: "PENDING" });
-  }
-  const cloudBase = `/v1/cloud/stores/${storeId}/migration`;
-  reportCloudMigration({ phase: "STARTING", percent: 22, messageAr: "يتم تجهيز دفعات النقل الآمنة…", totalChunks: manifest.chunkCount, completedChunks: 0 });
-  const started = await cloudMigrationRequest(cloudUrl, `${cloudBase}/start`, "POST", migrationKey, { manifest }) as { acceptedChunks?: unknown };
-  const acceptedChunks = typeof started.acceptedChunks === "number" && Number.isInteger(started.acceptedChunks) ? Math.min(Math.max(0, started.acceptedChunks), manifest.chunkCount) : 0;
-  for (let sequence = acceptedChunks; sequence < manifest.chunkCount; sequence += 1) {
-    const chunk = await localCloudMigrationRequest(`/v1/cloud-migration/${manifest.migrationId}/chunks/${sequence}`, "GET");
-    await cloudMigrationRequest(cloudUrl, `${cloudBase}/chunk`, "POST", migrationKey, chunk);
-    const completedChunks = sequence + 1;
-    reportCloudMigration({ phase: "UPLOADING", percent: Math.round(25 + (completedChunks / Math.max(1, manifest.chunkCount)) * 65), messageAr: `يتم رفع البيانات: الدفعة ${completedChunks} من ${manifest.chunkCount}`, completedChunks, totalChunks: manifest.chunkCount });
-  }
-  reportCloudMigration({ phase: "VERIFYING", percent: 92, messageAr: "يتم التحقق من اكتمال كل السجلات في السحابة…", completedChunks: manifest.chunkCount, totalChunks: manifest.chunkCount });
-  const finalized = await cloudMigrationRequest(cloudUrl, `${cloudBase}/finalize`, "POST", migrationKey, { migrationId: manifest.migrationId }) as { status?: string };
-  if (finalized.status !== "imported") throw { code: "CLOUD_IMPORT_INCOMPLETE", messageAr: "لم يكتمل التحقق من بيانات السحابة؛ لم يتم تغيير تشغيل نبتة المحلي." };
-  if (requiresOwnerClaim) {
-    reportCloudMigration({ phase: "PROTECTING_ACCOUNT", percent: 97, messageAr: "يتم حماية حساب المالك السحابي…", completedChunks: manifest.chunkCount, totalChunks: manifest.chunkCount });
-    await cloudMigrationRequest(cloudUrl, `/v1/cloud/stores/${storeId}/auth/claim`, "POST", migrationKey, { username: input.ownerUsername, password: input.ownerCloudPassword });
-  }
-  await cloudMigrationRequest(cloudUrl, `/v1/cloud/stores/${storeId}/terminals/register`, "POST", migrationKey, {});
-  await saveCloudflareConnection({
-    enabled: connection.enabled,
-    autoStart: connection.autoStart,
-    cloudCoreUrl: cloudUrl,
-    cloudStoreId: storeId,
-    cloudMigrationKey: migrationKey,
-    cloudMigrationId: manifest.migrationId,
-    cloudMigrationState: "IMPORTED",
-  });
-  reportCloudMigration({ phase: "COMPLETE", percent: 100, messageAr: "اكتمل رفع النسخة والتحقق منها؛ أصبحت النسخة السحابية الجديدة هي النسخة المحمية النشطة.", completedChunks: manifest.chunkCount, totalChunks: manifest.chunkCount });
-  return { storeId, recordCount: manifest.recordCount, chunkCount: manifest.chunkCount, status: "IMPORTED" };
-  } finally {
-    cloudMigrationInFlight = false;
-  }
-}
-
 async function chooseBackupDestination(): Promise<{ cancelled: boolean; path?: string }> {
   const options: SaveDialogOptions = {
     title: "حفظ نسخة نبتة الاحتياطية",
@@ -1550,10 +1005,6 @@ async function newestRecoveryCheckpoint(): Promise<string | null> {
 }
 
 async function restoreLocalDataFromBackup(): Promise<{ cancelled: boolean; restored?: boolean }> {
-  const config = desktopConfig ?? await loadDesktopConfig();
-  if (config.deviceMode === "SECONDARY") {
-    throw { code: "LOCAL_RECOVERY_NOT_AVAILABLE", messageAr: "الاستعادة المحلية متاحة على الجهاز الرئيسي فقط." };
-  }
   const checkpoint = await newestRecoveryCheckpoint();
   let archive: string | undefined;
   if (checkpoint) {
@@ -1594,6 +1045,7 @@ async function restoreLocalDataFromBackup(): Promise<{ cancelled: boolean; resto
   const answer = mainWindow ? await dialog.showMessageBox(mainWindow, confirmation) : await dialog.showMessageBox(confirmation);
   if (answer.response !== 0) return { cancelled: true };
 
+  if (hostStartPromise) await hostStartPromise.catch(() => undefined);
   pendingLocalRecoveryArchive = archive;
   try {
     await restartLocalEmbeddedServer();
@@ -1623,12 +1075,11 @@ async function callApi(request: IpcRequest): Promise<unknown> {
     const config = desktopConfig;
     if (!config) throw { code: "SERVER_NOT_CONFIGURED", messageAr: "أدخل عنوان خادم المتجر أولًا" };
     if (!config.terminalId) await saveDesktopConfig({ ...config, terminalId: request.payload.terminalId });
-    startCloudReconciliation();
     startMobilePrintQueue();
     const { token: _token, ...safe } = login;
     return safe;
   }
-  if (request.operation === "logout") { authToken = null; stopCloudReconciliation(); stopMobilePrintQueue(); }
+  if (request.operation === "logout") { authToken = null; stopMobilePrintQueue(); }
   if (request.operation === "setup") {
     const setup = data as { terminalId: string };
     const config = desktopConfig;
@@ -1644,98 +1095,12 @@ async function callApi(request: IpcRequest): Promise<unknown> {
   return data;
 }
 
-const catalogImageUrlMap = new Map<string, string>();
-const failedImageUrlSet = new Set<string>();
-let imageSyncRunning = false;
-
 function resolveImageMime(bytes: Buffer): string {
   if (bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a") return "image/png";
   if (bytes.subarray(0, 3).toString("hex") === "ffd8ff") return "image/jpeg";
   if (bytes.subarray(0, 4).toString("ascii") === "GIF8") return "image/gif";
   if (bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
   return "application/octet-stream";
-}
-
-async function fetchAndCacheImage(barcode: string, rawUrl: string, catalogRoot: string): Promise<Buffer | null> {
-  if (failedImageUrlSet.has(barcode)) return null;
-  try {
-    const encoded = encodeURI(rawUrl);
-    const response = await net.fetch(encoded, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NabtaPOS/1.0",
-        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-      },
-    });
-    if (!response.ok) {
-      failedImageUrlSet.add(barcode);
-      return null;
-    }
-    const arrayBuf = await response.arrayBuffer();
-    const bytes = Buffer.from(arrayBuf);
-    const mime = resolveImageMime(bytes);
-    if (mime === "application/octet-stream") {
-      failedImageUrlSet.add(barcode);
-      return null;
-    }
-    const targetFile = resolve(catalogRoot, `${barcode}.img`);
-    await mkdir(catalogRoot, { recursive: true });
-    await writeFile(targetFile, bytes);
-    return bytes;
-  } catch {
-    failedImageUrlSet.add(barcode);
-    return null;
-  }
-}
-
-async function startCatalogImageBackgroundSync(): Promise<void> {
-  if (imageSyncRunning || !desktopConfig) return;
-  imageSyncRunning = true;
-  try {
-    const catalogRoot = resolve(app.getPath("userData"), "blob_storage", "catalog");
-    await mkdir(catalogRoot, { recursive: true });
-
-    const endpoint = new URL("/v1/media/catalog-images", desktopConfig.serverUrl).toString();
-    const response = await net.fetch(endpoint).catch(() => null);
-    if (!response || !response.ok) {
-      imageSyncRunning = false;
-      return;
-    }
-    const items = (await response.json()) as Array<{ barcode: string; url: string }>;
-    for (const item of items) {
-      if (item.barcode && item.url) {
-        catalogImageUrlMap.set(item.barcode, item.url);
-      }
-    }
-
-    const pending: Array<{ barcode: string; url: string }> = [];
-    for (const [barcode, url] of catalogImageUrlMap.entries()) {
-      const targetFile = resolve(catalogRoot, `${barcode}.img`);
-      if (!existsSync(targetFile)) {
-        pending.push({ barcode, url });
-      }
-    }
-
-    if (pending.length === 0) {
-      imageSyncRunning = false;
-      return;
-    }
-
-    const concurrency = 3;
-    const worker = async () => {
-      while (pending.length > 0) {
-        const item = pending.shift();
-        if (!item) break;
-        await fetchAndCacheImage(item.barcode, item.url, catalogRoot);
-        await new Promise((r) => setTimeout(r, 60));
-      }
-    };
-
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  } catch {
-    // Graceful offline fallback
-  } finally {
-    imageSyncRunning = false;
-  }
 }
 
 async function registerProtocol(): Promise<void> {
@@ -1762,14 +1127,6 @@ async function registerProtocol(): Promise<void> {
       const mime = resolveImageMime(bytes);
       return new Response(new Uint8Array(bytes), { headers: { "Content-Type": mime, "Cache-Control": "public, max-age=31536000, immutable" } });
     } catch {
-      const sourceUrl = catalogImageUrlMap.get(barcode);
-      if (sourceUrl) {
-        const downloadedBytes = await fetchAndCacheImage(barcode, sourceUrl, catalogRoot);
-        if (downloadedBytes) {
-          const mime = resolveImageMime(downloadedBytes);
-          return new Response(new Uint8Array(downloadedBytes), { headers: { "Content-Type": mime, "Cache-Control": "public, max-age=31536000, immutable" } });
-        }
-      }
       return new Response("Not found", { status: 404 });
     }
   });
@@ -1778,6 +1135,10 @@ async function registerProtocol(): Promise<void> {
 async function createWindow(): Promise<void> {
   desktopConfig = await loadDesktopConfig();
   hardwareSettings = await loadHardwareSettings();
+  session.defaultSession.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*"] }, (details, callback) => {
+    const origin = new URL(details.url).origin;
+    callback({ cancel: origin !== LOCAL_SERVER_URL && !(process.env.NODE_ENV !== "production" && origin === "http://127.0.0.1:5173") && !(process.env.NODE_ENV === "test" && origin === "http://127.0.0.1:7443") });
+  });
   session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
   session.defaultSession.setCertificateVerifyProc((request, callback) => {
     if (!desktopConfig || request.hostname !== new URL(desktopConfig.serverUrl).hostname) return callback(-3);
@@ -1815,9 +1176,6 @@ async function createWindow(): Promise<void> {
   await mainWindow.loadURL(process.env.NABTA_DEV_URL ?? "nabta://app/index.html");
   mainWindow.once("ready-to-show", () => {
     mainWindow?.show();
-    setTimeout(() => {
-      void startCatalogImageBackgroundSync();
-    }, 4000);
   });
 }
 
@@ -2656,7 +2014,7 @@ ipcMain.handle("nabta:invoke", async (event, unknownRequest: unknown) => {
   try {
     if (!isTrustedSender(event.senderFrame)) throw { code: "UNTRUSTED_RENDERER", messageAr: "مصدر الطلب غير موثوق" };
     const request = ipcRequestSchema.parse(unknownRequest);
-    if (request.operation === "servers.discover") return { ok: true, data: await discoverServers() };
+    if (request.operation === "servers.discover") return { ok: true, data: [] };
     if (request.operation === "backups.choose-destination") return { ok: true, data: await chooseBackupDestination() };
     if (request.operation === "backups.choose-automatic-directory") return { ok: true, data: await chooseAutomaticBackupDirectory() };
     if (request.operation === "backups.import-from-file") return { ok: true, data: await chooseBackupImport() };
@@ -2669,56 +2027,11 @@ ipcMain.handle("nabta:invoke", async (event, unknownRequest: unknown) => {
       return { ok: true, data: { started: true } };
     }
     if (request.operation === "config.get") return { ok: true, data: desktopConfig ?? await loadDesktopConfig() };
-    if (request.operation === "config.set") {
-      const current = desktopConfig ?? await loadDesktopConfig();
-      const secondary = request.payload.deviceMode === "SECONDARY";
-      await saveDesktopConfig({
-        serverUrl: secondary ? request.payload.serverUrl : LOCAL_SERVER_URL,
-        terminalId: request.payload.terminalId ?? current.terminalId ?? randomUUID(),
-        certificateFingerprint: request.payload.certificateFingerprint,
-        deviceMode: secondary ? "SECONDARY" : "PRIMARY",
-        ...(secondary ? { terminalRelayKey: request.payload.terminalRelayKey ?? current.terminalRelayKey } : {}),
-      });
-      return { ok: true, data: desktopConfig };
-    }
-    if (request.operation === "multi-terminal.primary.enable") {
-      if (request.payload.enrollmentPin !== "281020") throw { code: "PRIMARY_DEVICE_PIN_INVALID", messageAr: "رمز تعيين الجهاز الرئيسي غير صحيح." };
-      const current = desktopConfig ?? await loadDesktopConfig();
-      await saveDesktopConfig({ serverUrl: LOCAL_SERVER_URL, terminalId: current.terminalId ?? randomUUID(), certificateFingerprint: "", deviceMode: "PRIMARY" });
-      return { ok: true, data: desktopConfig };
-    }
-    if (request.operation === "multi-terminal.join") {
-      const current = desktopConfig ?? await loadDesktopConfig();
-      const terminalId = current.terminalId ?? randomUUID();
-      const endpoint = new URL("/v1/terminals/enroll", request.payload.serverUrl).toString();
-      let response: Response;
-      try {
-        response = await net.fetch(endpoint, {
-          method: "POST",
-          headers: { Accept: "application/json", "Content-Type": "application/json", "X-Nabta-Terminal-Key": request.payload.relayKey },
-          body: JSON.stringify({ terminalId, terminalName: request.payload.terminalName, enrollmentPin: request.payload.enrollmentPin }),
-        });
-      } catch {
-        throw { code: "REMOTE_PRIMARY_UNAVAILABLE", messageAr: "تعذر الوصول إلى الجهاز الرئيسي عبر Cloudflare." };
-      }
-      const responseBody = await response.json().catch(() => null);
-      if (!response.ok) throw responseBody ?? { code: "TERMINAL_ENROLL_FAILED", messageAr: "تعذر ربط نقطة البيع بالجهاز الرئيسي." };
-      await saveDesktopConfig({ serverUrl: request.payload.serverUrl, terminalId, certificateFingerprint: "", deviceMode: "SECONDARY", terminalRelayKey: request.payload.relayKey });
-      return { ok: true, data: { ...desktopConfig, terminalName: request.payload.terminalName } };
-    }
-    if (request.operation === "cloudflare.connection.get") {
-      return { ok: true, data: cloudflareConnectionView(await readCloudflareConnection()) };
-    }
-    if (request.operation === "cloudflare.connection.update") {
-      const next = await saveCloudflareConnection(request.payload);
-      if (next.autoStart && process.platform === "win32") app.setLoginItemSettings({ openAtLogin: true });
-      if (!next.enabled) await stopCloudflareTunnel();
-      await restartLocalEmbeddedServer();
-      const status = await startCloudflareTunnel(true);
-      return { ok: true, data: status };
-    }
-    if (request.operation === "cloud.migration.run") {
-      return { ok: true, data: await runCloudMigration(request.payload) };
+    if (["config.set", "multi-terminal.primary.enable", "multi-terminal.join", "cloudflare.connection.get",
+      "cloudflare.connection.update", "cloud.migration.run", "payments.settings.update", "payments.devices.bind",
+      "payments.methods.refresh", "payments.intents.create", "payments.intents.verify", "payments.intents.cancel",
+      "payments.reconcile"].includes(request.operation)) {
+      throw { code: "LOCAL_ONLY", messageAr: "نسخة نبتة المحلية لا تستخدم اتصالاً خارجياً أو بوابات دفع إلكترونية. البيانات الحالية محفوظة." };
     }
     if (request.operation === "reports.print") return { ok: true, data: await printFinancialReport(request.payload) };
     if (request.operation === "reports.export-pdf") return { ok: true, data: await exportReportPdf(request.payload) };
@@ -2789,7 +2102,10 @@ if (runEmbeddedServer) {
     console.error("[nabta-host] embedded server failed", error);
     app.quit();
   });
+} else if (!app.requestSingleInstanceLock()) {
+  app.quit();
 } else {
+  app.on("second-instance", () => { if (mainWindow) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.focus(); } });
   if (process.env.NODE_ENV === "test") console.error("[nabta-e2e] waiting for app readiness");
   void app.whenReady().then(async () => {
     app.setAppUserModelId("eg.nabta.pos");
@@ -2797,14 +2113,10 @@ if (runEmbeddedServer) {
     // default Electron File/Edit menu has no customer-facing purpose.
     Menu.setApplicationMenu(null);
     if (process.env.NODE_ENV === "test") console.error("[nabta-e2e] app ready");
-    desktopConfig = await loadDesktopConfig();
-    const cloudflare = await readCloudflareConnection();
-    if (cloudflare.autoStart && process.platform === "win32") app.setLoginItemSettings({ openAtLogin: true });
     await registerProtocol();
     // Do not gate the desktop window on the local host. It is offline-first:
     // the UI appears immediately and starts/retries the bundled data service.
     await createWindow();
-    enableReleaseUpdates();
     if (process.env.NODE_ENV === "test") console.error("[nabta-e2e] desktop window created");
   }).catch(async (error) => {
     console.error("[nabta-desktop] startup failed", error);
@@ -2818,6 +2130,16 @@ if (runEmbeddedServer) {
     }
   });
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) void createWindow(); });
-  app.on("before-quit", () => { appIsQuitting = true; void stopSerialScanner(); void stopCloudflareTunnel(); stopCloudReconciliation(); stopMobilePrintQueue(); });
+  app.on("before-quit", (event) => {
+    appIsQuitting = true;
+    void stopSerialScanner();
+    stopMobilePrintQueue();
+    if (quittingAfterHostStopped || !localHostProcess) return;
+    event.preventDefault();
+    void stopLocalHost().catch((error) => void recordStartupDiagnostic("local-host-shutdown", error)).finally(() => {
+      quittingAfterHostStopped = true;
+      app.quit();
+    });
+  });
   app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
 }

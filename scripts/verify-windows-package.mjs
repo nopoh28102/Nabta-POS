@@ -1,14 +1,17 @@
 import { existsSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const outputDirectory = process.argv[2] ?? "release";
+const desktopPackage = JSON.parse(await readFile(path.join(root, "apps", "desktop", "package.json"), "utf8"));
+const outputDirectory = process.argv[2] ?? desktopPackage.build.directories.output;
 const outputRoot = path.resolve(root, "apps", "desktop", outputDirectory);
 const unpackedRoot = path.join(outputRoot, "win-unpacked");
 const runtimeRoot = path.join(unpackedRoot, "resources", "server-runtime");
 const fallbackRuntimeRoot = path.join(unpackedRoot, "resources", "app.asar.unpacked", "server-runtime");
+
+const expectedMigrations = (await readdir(path.join(root, "migrations"))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
 
 const requiredRuntimeFiles = [
   path.join("runner.mjs"),
@@ -21,23 +24,30 @@ async function validateRuntime(runtimePath, label) {
     .filter((relative) => !existsSync(path.join(runtimePath, relative)))
     .map((relative) => `${label}/${relative}`);
   const migrationDir = path.join(runtimePath, "migrations");
-  const migrationCount = existsSync(migrationDir)
-    ? (await readdir(migrationDir)).filter((name) => /^\d+_.+\.sql$/.test(name)).length
-    : 0;
-  if (migrationCount === 0) missing.push(`${label}/migrations/*.sql`);
-  return { missing, migrationCount };
+  const migrations = existsSync(migrationDir) ? await readdir(migrationDir) : [];
+  for (const file of expectedMigrations) {
+    if (!migrations.includes(file)) missing.push(`${label}/migrations/${file}`);
+  }
+  return { missing, migrationCount: expectedMigrations.length };
 }
 
 if (!existsSync(unpackedRoot)) throw new Error(`لم يُنشأ مجلد التطبيق المفكوك: ${unpackedRoot}`);
 
 const entries = await readdir(unpackedRoot);
-const applicationExecutable = entries.find((name) => name.endsWith(".exe") && name !== "elevate.exe");
+const applicationExecutable = entries.includes(`${desktopPackage.build.productName}.exe`);
 const installers = (await readdir(outputRoot))
-  .filter((name) => /^Nabta-POS-.+-x64\.exe$/i.test(name));
+  .filter((name) => name === `Nabta-POS-${desktopPackage.version}-x64.exe`);
 
 const primary = await validateRuntime(runtimeRoot, "resources/server-runtime");
 const fallback = await validateRuntime(fallbackRuntimeRoot, "resources/app.asar.unpacked/server-runtime");
+const unexpectedCloudResources = ["cloudflared", "primary-bootstrap"].filter(
+  (directory) => existsSync(path.join(unpackedRoot, "resources", directory)),
+);
+if (unexpectedCloudResources.length) {
+  throw new Error(`Local-only installer must not bundle: ${unexpectedCloudResources.join(", ")}`);
+}
 const missing = [
+  ...(existsSync(path.join(unpackedRoot, "resources", "installer-tools", "create-preinstall-backup.ps1")) ? [] : ["resources/installer-tools/create-preinstall-backup.ps1"]),
   ...primary.missing,
   ...fallback.missing,
   ...(applicationExecutable ? [] : ["win-unpacked/<application>.exe"]),
