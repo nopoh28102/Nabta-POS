@@ -14,7 +14,7 @@ import { createComprehensiveReportWorkbook, createExpiryWorkbook, createInventor
 import { createLabelLayout, createLabelRasterHtml, createTsplGapCalibrationJob, createTsplNativeBarcodeJob, createTsplRasterJob, encodeXp233bTsplBitmap, type LabelPrinterProfile } from "./printing/label-engine.js";
 import { deliveryOrderHtml, formatQtyForReceipt, purchaseReceiptThermalHtml, receiptHtml } from "./printing/receipt-engine.js";
 import { PersistentWindowsRawSpooler } from "./printing/raw-spooler.js";
-import { SilentUpdateController, updateScreenHtml, type UpdaterLike } from "./auto-update.js";
+import { SilentUpdateController, updateOnLaunch, updateScreenHtml, type LaunchUpdaterLike, type UpdaterLike } from "./auto-update.js";
 
 import { LOCAL_SERVER_PORT, LOCAL_SERVER_URL, resolveLocalConnection, type DesktopConfig } from "./local-connection.js";
 
@@ -39,33 +39,77 @@ const drawerRawSpooler = new PersistentWindowsRawSpooler();
 /** Start helpers in the background so the first sale is already fast. */
 let updateController: SilentUpdateController | null = null;
 
-/** Silent GitHub Releases updates for installed copies only. */
-async function startSilentUpdates(): Promise<void> {
-  if (!app.isPackaged || process.env.NODE_ENV === "test" || process.env.NABTA_DISABLE_AUTO_UPDATE === "1") return;
+function autoUpdatesEnabled(): boolean {
+  return app.isPackaged && process.env.NODE_ENV !== "test" && process.env.NABTA_DISABLE_AUTO_UPDATE !== "1";
+}
+
+function logUpdate(message: string, detail?: unknown): void {
+  const line = `${new Date().toISOString()} ${message}${detail instanceof Error ? `: ${detail.message}` : ""}
+`;
+  void appendFile(resolve(app.getPath("userData"), "update.log"), line, "utf8").catch(() => undefined);
+}
+
+async function loadAutoUpdater(): Promise<LaunchUpdaterLike | null> {
   try {
     const { default: electronUpdater } = await import("electron-updater");
-    updateController = new SilentUpdateController(electronUpdater.autoUpdater as unknown as UpdaterLike, {
-      log: (message, detail) => {
-        const line = `${new Date().toISOString()} ${message}${detail instanceof Error ? `: ${detail.message}` : ""}
-`;
-        void appendFile(resolve(app.getPath("userData"), "update.log"), line, "utf8").catch(() => undefined);
-      },
-    });
-    updateController.start();
+    return electronUpdater.autoUpdater as unknown as LaunchUpdaterLike;
   } catch (error) {
     console.error("[nabta-update] updater unavailable; continuing without automatic updates", error);
+    return null;
   }
 }
 
-/** The only moment the cashier sees anything: while the update installs. */
-function showUpdateScreen(version: string): void {
+/**
+ * At launch, before the register and its database start: when GitHub has a
+ * newer release and the internet is up, show the update screen and install
+ * it now. Returns true when the installer has taken over.
+ */
+async function installUpdateAtLaunch(): Promise<boolean> {
+  if (!autoUpdatesEnabled()) return false;
+  const updater = await loadAutoUpdater();
+  if (!updater) return false;
+  let screen: BrowserWindow | null = null;
+  const installed = await updateOnLaunch(updater, {
+    show: (version) => { screen = showUpdateScreen(version); },
+    progress: (percent) => {
+      const value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+      void screen?.webContents.executeJavaScript(`document.getElementById("nabta-update-progress").textContent = "جارٍ التنزيل ${value}%";`).catch(() => undefined);
+    },
+    // Only hidden here: destroying the last window would quit the program
+    // through window-all-closed before the register window exists.
+    close: () => { if (screen && !screen.isDestroyed()) screen.hide(); },
+  }, { log: logUpdate });
+  if (!installed) launchUpdateScreenToDiscard = screen;
+  return installed;
+}
+
+let launchUpdateScreenToDiscard: BrowserWindow | null = null;
+
+function discardLaunchUpdateScreen(): void {
+  const screen = launchUpdateScreenToDiscard;
+  launchUpdateScreenToDiscard = null;
+  if (screen && !screen.isDestroyed()) { screen.setClosable(true); screen.destroy(); }
+}
+
+/** Background GitHub Releases updates while the program runs (installed copies only). */
+async function startSilentUpdates(): Promise<void> {
+  if (!autoUpdatesEnabled()) return;
+  const updater = await loadAutoUpdater();
+  if (!updater) return;
+  updateController = new SilentUpdateController(updater as UpdaterLike, { log: logUpdate });
+  updateController.start();
+}
+
+/** Shown only while an update downloads or installs. */
+function showUpdateScreen(version: string): BrowserWindow {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
   const screen = new BrowserWindow({
-    width: 520, height: 300, resizable: false, minimizable: false, maximizable: false, closable: false,
+    width: 520, height: 320, resizable: false, minimizable: false, maximizable: false, closable: false,
     frame: false, alwaysOnTop: true, center: true, show: true, skipTaskbar: false,
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   void screen.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(updateScreenHtml(version))}`);
+  return screen;
 }
 
 function warmHardwareHelpers(): void {
@@ -355,7 +399,10 @@ async function startLocalEmbeddedServer(): Promise<void> {
         NABTA_REQUIRE_EXISTING_DATA: requireExistingData ? "1" : "0",
         // This is deliberately outside the application and live database directories.
         // The owner can copy the resulting archives to an encrypted external drive.
-        BACKUP_DIR: resolve(app.getPath("documents"), "Nabta Backups"),
+        BACKUP_DIR: nabtaBackupDir(),
+        // Earlier versions defaulted to Documents; a policy still pointing
+        // there is moved to BACKUP_DIR so no write ever targets Documents.
+        NABTA_LEGACY_BACKUP_DIR: legacyDocumentsBackupDir(),
       },
     });
     localHostProcess = child;
@@ -750,7 +797,7 @@ export function inventoryWorkbook(data: InventoryExcelExportResponse): Buffer {
 
 async function exportInventoryXlsx(data: InventoryExcelExportResponse): Promise<{ cancelled: boolean; path?: string; itemCount: number }> {
   const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo" }).format(new Date(data.generatedAt));
-  const options = { title: "حفظ ملف المخزون بصيغة Excel", defaultPath: resolve(app.getPath("documents"), `مخزون ${data.storeName} ${date}.xlsx`), filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }] };
+  const options = { title: "حفظ ملف المخزون بصيغة Excel", defaultPath: resolve(defaultSaveDir(), `مخزون ${data.storeName} ${date}.xlsx`), filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }] };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
   if (destination.canceled || !destination.filePath) return { cancelled: true, itemCount: data.items.length };
   await writeFile(destination.filePath, await createInventoryWorkbook(data));
@@ -759,7 +806,7 @@ async function exportInventoryXlsx(data: InventoryExcelExportResponse): Promise<
 
 async function exportExpiryXlsx(data: ExpiryWorkbookData): Promise<{ cancelled: boolean; path?: string; itemCount: number }> {
   const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo" }).format(new Date());
-  const options = { title: "حفظ تنبيه الصلاحية بصيغة Excel", defaultPath: resolve(app.getPath("documents"), `تنبيه صلاحية نبتة ${date}.xlsx`), filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }] };
+  const options = { title: "حفظ تنبيه الصلاحية بصيغة Excel", defaultPath: resolve(defaultSaveDir(), `تنبيه صلاحية نبتة ${date}.xlsx`), filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }] };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
   if (destination.canceled || !destination.filePath) return { cancelled: true, itemCount: data.lots.length };
   await writeFile(destination.filePath, await createExpiryWorkbook(data));
@@ -769,7 +816,7 @@ async function exportExpiryXlsx(data: ExpiryWorkbookData): Promise<{ cancelled: 
 async function exportInventoryPeriodicXlsx(data: InventoryPeriodicExcelExportResponse): Promise<{ cancelled: boolean; path?: string; soldItemCount: number; reorderItemCount: number }> {
   const options = {
     title: "حفظ ملف الجرد الدوري بصيغة Excel",
-    defaultPath: resolve(app.getPath("documents"), `${data.periodLabel} ${data.storeName} ${data.periodStart} - ${data.periodEnd}.xlsx`),
+    defaultPath: resolve(defaultSaveDir(), `${data.periodLabel} ${data.storeName} ${data.periodStart} - ${data.periodEnd}.xlsx`),
     filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }],
   };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
@@ -819,7 +866,7 @@ export function productsWorkbook(data: ProductExcelExportResponse): Buffer {
 async function exportProductsXlsx(data: ProductExcelExportResponse): Promise<{ cancelled: boolean; path?: string; itemCount: number }> {
   const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo" }).format(new Date(data.generatedAt));
   const label = data.mode === "INTERNAL" ? "قائمة جملة" : "قائمة أسعار";
-  const options = { title: "حفظ قائمة الأصناف بصيغة Excel", defaultPath: resolve(app.getPath("documents"), `${label} ${data.storeName} ${date}.xlsx`), filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }] };
+  const options = { title: "حفظ قائمة الأصناف بصيغة Excel", defaultPath: resolve(defaultSaveDir(), `${label} ${data.storeName} ${date}.xlsx`), filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }] };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
   if (destination.canceled || !destination.filePath) return { cancelled: true, itemCount: data.items.length };
   await writeFile(destination.filePath, await createProductsWorkbook(data));
@@ -828,7 +875,7 @@ async function exportProductsXlsx(data: ProductExcelExportResponse): Promise<{ c
 
 async function exportProductSyncWorkbook(data: ProductExcelExportResponse): Promise<{ cancelled: boolean; path?: string; itemCount: number }> {
   const date = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo" }).format(new Date(data.generatedAt));
-  const options = { title: "حفظ قالب تعديل الأصناف", defaultPath: resolve(app.getPath("documents"), `تعديل أصناف ${data.storeName} ${date}.xlsx`), filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }] };
+  const options = { title: "حفظ قالب تعديل الأصناف", defaultPath: resolve(defaultSaveDir(), `تعديل أصناف ${data.storeName} ${date}.xlsx`), filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }] };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
   if (destination.canceled || !destination.filePath) return { cancelled: true, itemCount: data.items.length };
   await writeFile(destination.filePath, await createProductSyncWorkbook(data));
@@ -836,7 +883,7 @@ async function exportProductSyncWorkbook(data: ProductExcelExportResponse): Prom
 }
 
 async function exportShiftsXlsx(data: ShiftHistoryExcelExportResponse): Promise<{ cancelled: boolean; path?: string; itemCount: number }> {
-  const options = { title: "حفظ سجل الورديات بصيغة Excel", defaultPath: resolve(app.getPath("documents"), `ورديات ${data.storeName} ${data.month}.xlsx`), filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }] };
+  const options = { title: "حفظ سجل الورديات بصيغة Excel", defaultPath: resolve(defaultSaveDir(), `ورديات ${data.storeName} ${data.month}.xlsx`), filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }] };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
   if (destination.canceled || !destination.filePath) return { cancelled: true, itemCount: data.items.length };
   await writeFile(destination.filePath, await createShiftsWorkbook(data));
@@ -846,7 +893,7 @@ async function exportShiftsXlsx(data: ShiftHistoryExcelExportResponse): Promise<
 async function exportComprehensiveReportXlsx(data: ComprehensiveReportResponse): Promise<{ cancelled: boolean; path?: string }> {
   const options = {
     title: "حفظ التقرير التشغيلي الشامل بصيغة Excel",
-    defaultPath: resolve(app.getPath("documents"), `تقرير شامل ${data.storeName} ${data.period.from} - ${data.period.to}.xlsx`),
+    defaultPath: resolve(defaultSaveDir(), `تقرير شامل ${data.storeName} ${data.period.from} - ${data.period.to}.xlsx`),
     filters: [{ name: "Excel Workbook", extensions: ["xlsx"] }],
   };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
@@ -995,10 +1042,30 @@ function stopMobilePrintQueue(): void {
   mobilePrintQueueBusy = false;
 }
 
+/**
+ * Windows Defender "Controlled folder access" blocks unknown programs from
+ * writing to Documents, Desktop, Pictures and similar folders and shows the
+ * cashier an alarming "Unauthorized changes blocked" alert. Nabta therefore
+ * never writes there on its own: backups live in "Nabta Backups" inside the
+ * user's profile folder, which that feature does not protect, and save
+ * dialogs open in Downloads.
+ */
+function nabtaBackupDir(): string {
+  return resolve(app.getPath("home"), "Nabta Backups");
+}
+
+function legacyDocumentsBackupDir(): string {
+  return resolve(app.getPath("documents"), "Nabta Backups");
+}
+
+function defaultSaveDir(): string {
+  try { return app.getPath("downloads"); } catch { return app.getPath("home"); }
+}
+
 async function chooseBackupDestination(): Promise<{ cancelled: boolean; path?: string }> {
   const options: SaveDialogOptions = {
     title: "حفظ نسخة نبتة الاحتياطية",
-    defaultPath: resolve(app.getPath("documents"), "Nabta Backups", `nabta-${new Date().toISOString().replace(/[:.]/g, "-")}.dump`),
+    defaultPath: resolve(nabtaBackupDir(), `nabta-${new Date().toISOString().replace(/[:.]/g, "-")}.dump`),
     filters: [{ name: "نسخة نبتة الاحتياطية", extensions: ["dump"] }],
     properties: ["createDirectory", "showOverwriteConfirmation"],
   };
@@ -1011,7 +1078,7 @@ async function chooseBackupDestination(): Promise<{ cancelled: boolean; path?: s
 async function chooseAutomaticBackupDirectory(): Promise<{ cancelled: boolean; path?: string; createdPath?: string }> {
   const options: OpenDialogOptions = {
     title: "اختيار مجلد النسخ الاحتياطي التلقائي",
-    defaultPath: resolve(app.getPath("documents"), "Nabta Backups"),
+    defaultPath: nabtaBackupDir(),
     properties: ["openDirectory", "createDirectory"],
   };
   const destination = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
@@ -1045,7 +1112,9 @@ async function newestRecoveryCheckpoint(): Promise<string | null> {
   // The local host falls back to the app data folder when Windows blocks
   // writes to Documents (Controlled folder access), so look in both places.
   const checkpointDirs = [
-    resolve(app.getPath("documents"), "Nabta Backups", "recovery-checkpoints"),
+    resolve(nabtaBackupDir(), "recovery-checkpoints"),
+    // Read-only look at the old Documents location; reading is never blocked.
+    resolve(legacyDocumentsBackupDir(), "recovery-checkpoints"),
     resolve(app.getPath("userData"), "local-data", "backups", "recovery-checkpoints"),
   ];
   const candidates = (await Promise.all(checkpointDirs.map(async (checkpointDir) => {
@@ -1294,7 +1363,7 @@ function reportPdfHtml(report: ReportPdfExportRequest): string {
 async function exportReportPdf(report: ReportPdfExportRequest): Promise<{ cancelled: boolean; path?: string }> {
   const options = {
     title: "حفظ التقرير المالي بصيغة PDF",
-    defaultPath: resolve(app.getPath("documents"), `تقرير نبتة ${report.from} - ${report.to}.pdf`),
+    defaultPath: resolve(defaultSaveDir(), `تقرير نبتة ${report.from} - ${report.to}.pdf`),
     filters: [{ name: "ملف PDF", extensions: ["pdf"] }],
   };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
@@ -1348,7 +1417,7 @@ function reorderListHtml(report: ReorderListDocumentRequest): string {
 }
 
 async function exportReorderListPdf(report: ReorderListDocumentRequest): Promise<{ cancelled: boolean; path?: string }> {
-  const options = { title: "حفظ قائمة الشراء بصيغة PDF", defaultPath: resolve(app.getPath("documents"), "قائمة شراء نبتة.pdf"), filters: [{ name: "ملف PDF", extensions: ["pdf"] }] };
+  const options = { title: "حفظ قائمة الشراء بصيغة PDF", defaultPath: resolve(defaultSaveDir(), "قائمة شراء نبتة.pdf"), filters: [{ name: "ملف PDF", extensions: ["pdf"] }] };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
   if (destination.canceled || !destination.filePath) return { cancelled: true };
   const reportWindow = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
@@ -1381,7 +1450,7 @@ function partnerListHtml(report: PartnerListDocumentRequest): string {
 }
 
 async function exportPartnerListPdf(report: PartnerListDocumentRequest): Promise<{ cancelled: boolean; path?: string }> {
-  const options = { title: "حفظ دليل الموردين والعملاء بصيغة PDF", defaultPath: resolve(app.getPath("documents"), `${report.title}.pdf`), filters: [{ name: "ملف PDF", extensions: ["pdf"] }] };
+  const options = { title: "حفظ دليل الموردين والعملاء بصيغة PDF", defaultPath: resolve(defaultSaveDir(), `${report.title}.pdf`), filters: [{ name: "ملف PDF", extensions: ["pdf"] }] };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
   if (destination.canceled || !destination.filePath) return { cancelled: true };
   const reportWindow = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
@@ -2084,7 +2153,7 @@ function purchaseReceiptHtml(request: PurchaseReceiptPrintRequest): string {
 }
 
 async function exportPurchaseReceiptPdf(request: PurchaseReceiptPrintRequest): Promise<{ cancelled: boolean; path?: string }> {
-  const options = { title: "حفظ فاتورة التوريد بصيغة PDF", defaultPath: resolve(app.getPath("documents"), `فاتورة-توريد-${request.receipt.invoiceNo}.pdf`), filters: [{ name: "ملف PDF", extensions: ["pdf"] }] };
+  const options = { title: "حفظ فاتورة التوريد بصيغة PDF", defaultPath: resolve(defaultSaveDir(), `فاتورة-توريد-${request.receipt.invoiceNo}.pdf`), filters: [{ name: "ملف PDF", extensions: ["pdf"] }] };
   const destination = mainWindow ? await dialog.showSaveDialog(mainWindow, options) : await dialog.showSaveDialog(options);
   if (destination.canceled || !destination.filePath) return { cancelled: true };
   const reportWindow = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
@@ -2214,9 +2283,13 @@ if (runEmbeddedServer) {
     Menu.setApplicationMenu(null);
     if (process.env.NODE_ENV === "test") console.error("[nabta-e2e] app ready");
     await registerProtocol();
+    // A newer release is installed before the register opens, so the cashier
+    // never starts a sale on a version that is about to be replaced.
+    if (await installUpdateAtLaunch()) return;
     // Do not gate the desktop window on the local host. It is offline-first:
     // the UI appears immediately and starts/retries the bundled data service.
     await createWindow();
+    discardLaunchUpdateScreen();
     if (process.env.NODE_ENV === "test") console.error("[nabta-e2e] desktop window created");
     void startSilentUpdates();
   }).catch(async (error) => {
