@@ -42,3 +42,6 @@ try {
 } finally {
   Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+# The expected locked-file failure left LASTEXITCODE=1; assertions above passed.
+exit 0
