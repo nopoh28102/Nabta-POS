@@ -370,7 +370,10 @@ export function registerStockRoutes(app: FastifyInstance, db: Database): void {
   app.get("/v1/stock-movements", async (request) => {
     const auth = requirePermission(request, "STOCK_COUNT");
     const query = request.query as Record<string, unknown>;
-    const productId = typeof query.productId === "string" ? query.productId : null;
+    const productId = typeof query.productId === "string" && query.productId !== "" ? query.productId : null;
+    if (productId !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(productId)) {
+      throw new ApiError(400, "INVALID_PRODUCT_ID", "معرّف الصنف غير صالح");
+    }
     const result = await db.query(`
       SELECT sm.id, sm.product_id, p.name_ar, sm.movement_type, sm.qty_delta_milli, sm.value_delta_minor,
              sm.balance_qty_milli, sm.balance_value_minor, sm.reference_type, sm.reference_id,

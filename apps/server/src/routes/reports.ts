@@ -31,6 +31,13 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
           AND ($3::uuid IS NULL OR s.branch_id = $3)
           AND ($4::uuid IS NULL OR s.terminal_id = $4)
           AND ($5::payment_method IS NULL OR EXISTS (SELECT 1 FROM payments p WHERE p.sale_id = s.id AND p.method = $5))
+      ), scoped_sales AS (
+        -- Returns are recognised on the day they are posted (when the refund
+        -- leaves the drawer), even for a sale from an earlier period.
+        SELECT s.id FROM sales s
+        WHERE ($3::uuid IS NULL OR s.branch_id = $3)
+          AND ($4::uuid IS NULL OR s.terminal_id = $4)
+          AND ($5::payment_method IS NULL OR EXISTS (SELECT 1 FROM payments p WHERE p.sale_id = s.id AND p.method = $5))
       ), sale_totals AS (
         SELECT COALESCE(sum(subtotal_minor),0)::bigint AS gross_sales,
                COALESCE(sum(discount_minor),0)::bigint AS discounts,
@@ -41,12 +48,12 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
       ), return_totals AS (
         SELECT COALESCE(sum(sr.total_refund_minor),0)::bigint AS returns,
                COALESCE(sum(sr.cost_reversal_minor),0)::bigint AS returned_cogs
-        FROM sale_returns sr JOIN filtered_sales fs ON fs.id = sr.sale_id
+        FROM sale_returns sr JOIN scoped_sales fs ON fs.id = sr.sale_id
         WHERE (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND sr.posted_at >= ($1::date - 1)::timestamptz AND sr.posted_at < ($2::date + 2)::timestamptz
       ), losses AS (
         SELECT COALESCE(sum(srl.cost_minor),0)::bigint AS damaged
         FROM sale_return_lines srl JOIN sale_returns sr ON sr.id = srl.return_id
-        JOIN filtered_sales fs ON fs.id = sr.sale_id
+        JOIN scoped_sales fs ON fs.id = sr.sale_id
         WHERE srl.condition = 'DAMAGED'
           AND (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND sr.posted_at >= ($1::date - 1)::timestamptz AND sr.posted_at < ($2::date + 2)::timestamptz
       ), expenses AS (
@@ -93,15 +100,18 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
           SELECT s.* FROM sales s WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND s.posted_at >= ($1::date - 1)::timestamptz AND s.posted_at < ($2::date + 2)::timestamptz
             AND ($3::uuid IS NULL OR s.branch_id = $3) AND ($4::uuid IS NULL OR s.terminal_id = $4)
             AND ($5::payment_method IS NULL OR EXISTS (SELECT 1 FROM payments p WHERE p.sale_id = s.id AND p.method = $5))
+        ), scoped_sales AS (
+          SELECT s.id FROM sales s WHERE ($3::uuid IS NULL OR s.branch_id = $3) AND ($4::uuid IS NULL OR s.terminal_id = $4)
+            AND ($5::payment_method IS NULL OR EXISTS (SELECT 1 FROM payments p WHERE p.sale_id = s.id AND p.method = $5))
         ), sale_totals AS (
           SELECT COALESCE(sum(subtotal_minor),0)::bigint gross_sales, COALESCE(sum(discount_minor),0)::bigint discounts,
             COALESCE(sum(total_minor),0)::bigint sale_net, COALESCE(sum(cost_minor),0)::bigint gross_cogs, count(*)::bigint invoice_count FROM filtered_sales
         ), return_totals AS (
           SELECT COALESCE(sum(sr.total_refund_minor),0)::bigint returns, COALESCE(sum(sr.cost_reversal_minor),0)::bigint returned_cogs
-          FROM sale_returns sr JOIN filtered_sales fs ON fs.id = sr.sale_id WHERE (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND sr.posted_at >= ($1::date - 1)::timestamptz AND sr.posted_at < ($2::date + 2)::timestamptz
+          FROM sale_returns sr JOIN scoped_sales fs ON fs.id = sr.sale_id WHERE (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND sr.posted_at >= ($1::date - 1)::timestamptz AND sr.posted_at < ($2::date + 2)::timestamptz
         ), losses AS (
           SELECT COALESCE(sum(srl.cost_minor),0)::bigint damaged FROM sale_return_lines srl JOIN sale_returns sr ON sr.id = srl.return_id
-          JOIN filtered_sales fs ON fs.id = sr.sale_id WHERE srl.condition = 'DAMAGED' AND (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND sr.posted_at >= ($1::date - 1)::timestamptz AND sr.posted_at < ($2::date + 2)::timestamptz
+          JOIN scoped_sales fs ON fs.id = sr.sale_id WHERE srl.condition = 'DAMAGED' AND (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND sr.posted_at >= ($1::date - 1)::timestamptz AND sr.posted_at < ($2::date + 2)::timestamptz
         ), expenses AS (
           SELECT COALESCE(sum(cm.amount_minor),0)::bigint expenses FROM cash_movements cm JOIN shifts sh ON sh.id = cm.shift_id JOIN terminals t ON t.id = sh.terminal_id
           LEFT JOIN shop_consumptions sc ON sc.cash_movement_id = cm.id

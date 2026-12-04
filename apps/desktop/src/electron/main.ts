@@ -529,10 +529,10 @@ function apiPath(request: IpcRequest): { method: "GET" | "POST" | "PUT" | "DELET
     case "partners.documents.pay": return { method: "POST", path: `/v1/partners/documents/${request.payload.payment.documentId}/payments`, body: request.payload, headers: { "Idempotency-Key": request.payload.idempotencyKey } };
     case "shifts.current": return { method: "GET", path: "/v1/shifts/current" };
     case "shifts.open": return { method: "POST", path: "/v1/shifts", body: request.payload };
-    case "shifts.cash-movement": return { method: "POST", path: `/v1/shifts/${request.payload.shiftId}/cash-movements`, body: request.payload.movement };
+    case "shifts.cash-movement": return { method: "POST", path: `/v1/shifts/${request.payload.shiftId}/cash-movements`, body: request.payload.movement, ...(request.payload.idempotencyKey ? { headers: { "Idempotency-Key": request.payload.idempotencyKey } } : {}) };
     case "shop-consumptions.list": return { method: "GET", path: `/v1/shop-consumptions?from=${encodeURIComponent(request.payload.from)}&to=${encodeURIComponent(request.payload.to)}` };
     case "payroll.list": return { method: "GET", path: `/v1/payroll?month=${encodeURIComponent(request.payload.month)}` };
-    case "payroll.create": return { method: "POST", path: "/v1/payroll", body: request.payload };
+    case "payroll.create": { const { idempotencyKey, ...entry } = request.payload; return { method: "POST", path: "/v1/payroll", body: entry, ...(idempotencyKey ? { headers: { "Idempotency-Key": idempotencyKey } } : {}) }; }
     case "financial-periods.list": return { method: "GET", path: "/v1/financial-periods" };
     case "financial-periods.close": return { method: "POST", path: "/v1/financial-periods/close", body: request.payload };
     case "shifts.close": {

@@ -4972,6 +4972,28 @@ function qtyFromInput(value: string): number {
   return qty;
 }
 
+type StockMovementRow = {
+  id: string;
+  movement_type: string;
+  qty_delta_milli: number | string;
+  balance_qty_milli: number | string;
+  balance_value_minor: number | string;
+  reason: string | null;
+  occurred_at: string;
+};
+
+const STOCK_MOVEMENT_LABELS: Record<string, string> = {
+  OPENING: "رصيد افتتاحي",
+  PURCHASE_RECEIPT: "استلام مشتريات",
+  SALE: "بيع",
+  SALE_RETURN: "مرتجع مبيعات",
+  SUPPLIER_RETURN: "مرتجع للمورد",
+  COUNT_ADJUSTMENT: "تسوية جرد",
+  WRITE_OFF: "إعدام / تالف",
+  TRANSFER_IN: "تحويل وارد",
+  TRANSFER_OUT: "تحويل صادر",
+};
+
 function InventoryScreen({
   products,
   shift,
@@ -5000,8 +5022,10 @@ function InventoryScreen({
   const [returnLineId, setReturnLineId] = useState("");
   const [expiry, setExpiry] = useState<ExpiryLot[]>([]);
   const [section, setSection] = useState<
-    "receive" | "count" | "returns" | "expiry"
+    "receive" | "count" | "returns" | "expiry" | "movements"
   >("receive");
+  const [movements, setMovements] = useState<StockMovementRow[]>([]);
+  const [movementsLoading, setMovementsLoading] = useState(false);
   const [receiptLines, setReceiptLines] = useState<ReceiptLineDraft[]>(initialReceiptDraft.lines);
   const [receiptBarcode, setReceiptBarcode] = useState("");
   const [receiptSupplier, setReceiptSupplier] = useState(initialReceiptDraft.supplier);
@@ -5056,6 +5080,17 @@ function InventoryScreen({
     () => new Date(receiptIssuedAt).toLocaleString("ar-EG", { timeZone: "Africa/Cairo", dateStyle: "medium", timeStyle: "short" }),
     [receiptIssuedAt],
   );
+  // Item card: the append-only stock ledger for the selected product.
+  useEffect(() => {
+    if (section !== "movements" || !product?.id) return;
+    let cancelled = false;
+    setMovementsLoading(true);
+    invoke<{ movements: StockMovementRow[] }>({ operation: "stock.movements", payload: { productId: product.id } })
+      .then((result) => { if (!cancelled) setMovements(result.movements); })
+      .catch((cause) => { if (!cancelled) { setMovements([]); setMessage(errorMessage(cause)); } })
+      .finally(() => { if (!cancelled) setMovementsLoading(false); });
+    return () => { cancelled = true; };
+  }, [section, product?.id]);
   useEffect(() => {
     if (!priceAlert) return;
     const timer = window.setTimeout(() => setPriceAlert(null), 10_000);
@@ -5708,6 +5743,7 @@ function InventoryScreen({
             ["count", "جرد وتصحيح"],
             ["returns", "مرتجع مبيعات"],
             ["expiry", "تنبيه الصلاحية"],
+            ["movements", "كارت الصنف"],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -5770,7 +5806,7 @@ function InventoryScreen({
           </Field>
         </div>
       )}
-      {section === "count" && (
+      {(section === "count" || section === "movements") && (
         <div className="operation-picker">
           <Field label="الصنف">
             <SearchableSelect
@@ -6228,6 +6264,50 @@ function InventoryScreen({
                 تسجيل المرتجع
               </button>
             </form>
+          )}
+        </section>
+      )}
+      {section === "movements" && product && (
+        <section className="panel table-wrap operation-panel">
+          <div className="section-head">
+            <div>
+              <h2>كارت الصنف — {product.nameAr}</h2>
+              <p className="panel-help">كل حركة دخلت أو خرجت من المخزون بالترتيب، مع الرصيد بعد كل حركة. السجل لا يُعدَّل ولا يُحذف. يُعرض آخر 500 حركة.</p>
+            </div>
+            <p className="stock-balance">الرصيد الحالي: <strong>{formatQty(product.availableQtyMilli, product.unitKind)}</strong></p>
+          </div>
+          {movementsLoading ? (
+            <p className="empty-state">جارٍ تحميل الحركات…</p>
+          ) : movements.length === 0 ? (
+            <p className="empty-state">لا توجد حركات مخزون لهذا الصنف بعد.</p>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>التاريخ</th>
+                  <th>نوع الحركة</th>
+                  <th>الكمية</th>
+                  <th>الرصيد بعدها</th>
+                  {canViewCost && <th>القيمة بالتكلفة</th>}
+                  <th>البيان</th>
+                </tr>
+              </thead>
+              <tbody>
+                {movements.map((movement) => {
+                  const qty = Number(movement.qty_delta_milli);
+                  return (
+                    <tr key={movement.id}>
+                      <td>{new Date(movement.occurred_at).toLocaleString("ar-EG", { timeZone: "Africa/Cairo", dateStyle: "medium", timeStyle: "short" })}</td>
+                      <td>{STOCK_MOVEMENT_LABELS[movement.movement_type] ?? movement.movement_type}</td>
+                      <td className={qty < 0 ? "negative" : "positive"}>{qty > 0 ? "+" : "−"}{formatQty(Math.abs(qty), product.unitKind)}</td>
+                      <td>{formatQty(Number(movement.balance_qty_milli), product.unitKind)}</td>
+                      {canViewCost && <td>{formatMoney(Number(movement.balance_value_minor))}</td>}
+                      <td>{movement.reason ?? ""}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           )}
         </section>
       )}
@@ -8491,6 +8571,23 @@ function ShiftScreen({
   );
 }
 
+/**
+ * One idempotency key per distinct submission: resubmitting the same form
+ * contents (double click, retry after an error) reuses the key so the server
+ * posts it once; changed contents or a completed post get a fresh key.
+ */
+function useSubmissionKey(): { keyFor(payload: unknown): string; done(): void } {
+  const current = useRef<{ fingerprint: string; key: string } | null>(null);
+  return useMemo(() => ({
+    keyFor(payload: unknown): string {
+      const fingerprint = JSON.stringify(payload);
+      if (current.current?.fingerprint !== fingerprint) current.current = { fingerprint, key: crypto.randomUUID() };
+      return current.current.key;
+    },
+    done(): void { current.current = null; },
+  }), []);
+}
+
 function ExpensesScreen({
   shift,
   refresh,
@@ -8503,6 +8600,9 @@ function ExpensesScreen({
   const [month, setMonth] = useState(() => new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo", year: "numeric", month: "2-digit" }).format(new Date()));
   const [consumptions, setConsumptions] = useState<ShopConsumption[]>([]);
   const [consumptionBusy, setConsumptionBusy] = useState(false);
+  const [movementPosting, setMovementPosting] = useState(false);
+  const movementPostingRef = useRef(false);
+  const movementKey = useSubmissionKey();
   const movementLabel =
     movementType === "CONSUMPTION"
       ? "استهلاك المحل"
@@ -8540,12 +8640,11 @@ function ExpensesScreen({
     const data = new FormData(form);
     const isConsumption = movementType === "CONSUMPTION";
     const itemName = String(data.get("itemName") ?? "").trim();
+    if (movementPostingRef.current) return;
+    movementPostingRef.current = true;
+    setMovementPosting(true);
     try {
-      await invoke({
-        operation: "shifts.cash-movement",
-        payload: {
-          shiftId: shift.id,
-          movement: {
+      const movement = {
             type: isConsumption ? "EXPENSE" : movementType,
             amountMinor: minorFromInput(String(data.get("amount"))),
             reason: isConsumption ? `استهلاك المحل: ${itemName}` : String(data.get("reason")),
@@ -8560,9 +8659,12 @@ function ExpensesScreen({
                 note: String(data.get("note") ?? "").trim() || undefined,
               },
             } : {}),
-          },
-        },
+      };
+      await invoke({
+        operation: "shifts.cash-movement",
+        payload: { shiftId: shift.id, movement, idempotencyKey: movementKey.keyFor({ shiftId: shift.id, movement }) },
       });
+      movementKey.done();
       form.reset();
       await refresh();
       if (isConsumption) await loadConsumptions();
@@ -8575,6 +8677,9 @@ function ExpensesScreen({
       );
     } catch (cause) {
       setMessage(errorMessage(cause));
+    } finally {
+      movementPostingRef.current = false;
+      setMovementPosting(false);
     }
   }
   return (
@@ -8653,7 +8758,7 @@ function ExpensesScreen({
                   <input name="amount" inputMode="decimal" dir="ltr" required />
                 </Field>
               </>}
-              <button className="primary full">تسجيل {movementLabel}</button>
+              <button className="primary full" disabled={movementPosting}>{movementPosting ? "جارٍ التسجيل..." : `تسجيل ${movementLabel}`}</button>
             </form>
           </>
         ) : (
@@ -10217,6 +10322,8 @@ function ReportsScreen({
 }
 
 function PayrollPanel({ month, shift }: { month: string; shift: Shift | null }): ReactNode {
+  const payrollKey = useSubmissionKey();
+  const payrollPostingRef = useRef(false);
   type ManagedEmployee = { id: string; displayName: string; active: boolean; role: string };
   type PayrollRow = { id: string; employeeName: string; netMinor: number; paymentMethod: string; paidOn: string };
   const [employees, setEmployees] = useState<ManagedEmployee[]>([]);
@@ -10237,17 +10344,25 @@ function PayrollPanel({ month, shift }: { month: string; shift: Shift | null }):
   useEffect(() => { void refresh(); }, [refresh]);
   async function save(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    const minor = (name: string): number => Math.max(0, Math.round(Number(form.get(name) || 0) * 100));
-    const paymentMethod = String(form.get("paymentMethod")) as "CASH" | "BANK_TRANSFER" | "WALLET";
+    // Capture the form now: React clears event.currentTarget after an await,
+    // which used to throw after a successful save and invite a duplicate post.
+    const formElement = event.currentTarget;
+    const form = new FormData(formElement);
+    if (payrollPostingRef.current) return;
+    payrollPostingRef.current = true;
     setBusy(true);
     try {
-      await invoke({ operation: "payroll.create", payload: {
+      // Exact integer piastres, same parser as every other money field.
+      const minor = (name: string): number => minorFromInput(String(form.get(name) ?? "").trim() || "0");
+      const paymentMethod = String(form.get("paymentMethod")) as "CASH" | "BANK_TRANSFER" | "WALLET";
+      const entry = {
         employeeUserId: String(form.get("employeeUserId")), payrollMonth: month, baseMinor: minor("base"), overtimeMinor: minor("overtime"), bonusMinor: minor("bonus"), deductionMinor: minor("deduction"), advanceMinor: minor("advance"),
         paymentMethod, ...(paymentMethod === "CASH" && shift ? { shiftId: shift.id } : {}), paidOn: String(form.get("paidOn")), note: String(form.get("note") || "") || undefined,
-      } });
-      event.currentTarget.reset(); setMessage("تم تسجيل الراتب ضمن مصروفات الشهر وسجل التدقيق."); await refresh();
-    } catch (cause) { setMessage(errorMessage(cause)); } finally { setBusy(false); }
+      };
+      await invoke({ operation: "payroll.create", payload: { ...entry, idempotencyKey: payrollKey.keyFor(entry) } });
+      payrollKey.done();
+      formElement.reset(); setMessage("تم تسجيل الراتب ضمن مصروفات الشهر وسجل التدقيق."); await refresh();
+    } catch (cause) { setMessage(errorMessage(cause)); } finally { payrollPostingRef.current = false; setBusy(false); }
   }
   return <section className="panel report-details">
     <div className="panel-title-row"><div><h2>الرواتب الشهرية</h2><p>سجّل الاستحقاق والخصومات والسلف. الراتب النقدي يخصم من الدرج المفتوح، والتحويل والمحفظة يظهران في الربح دون تغيير الدرج.</p></div><button type="button" onClick={() => void refresh()} disabled={busy}>تحديث</button></div>

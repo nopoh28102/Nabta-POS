@@ -12,6 +12,7 @@ interface SaleLineRow {
   id: string;
   product_id: string | null;
   qty_milli: number;
+  unit_kind_snapshot: "PIECE" | "WEIGHT";
   net_minor: number;
   cost_minor: number;
   returned_qty_milli: number;
@@ -50,6 +51,11 @@ export function registerReturnRoutes(app: FastifyInstance, db: Database): void {
       const byId = new Map(lines.rows.map((line) => [line.id, line]));
       const calculated = body.lines.map((requested) => {
         const line = byId.get(requested.saleLineId)!;
+        // Same rule as selling: a piece item is returned in whole units, or
+        // stock would hold a fraction of a piece that can never be sold.
+        if (line.unit_kind_snapshot === "PIECE" && requested.qtyMilli % 1000 !== 0) {
+          throw new ApiError(422, "PIECE_FRACTION", "صنف القطعة يُرتجع بعدد صحيح فقط");
+        }
         let refundMinor: number;
         let costMinor: number;
         try {
