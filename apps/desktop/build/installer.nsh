@@ -71,3 +71,29 @@
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "Unregister-ScheduledTask -TaskName ''NabtaPOSServer'' -Confirm:$$false -ErrorAction SilentlyContinue"'
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "Get-NetFirewallRule -DisplayName ''Nabta POS API'',''Nabta POS Discovery'' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue"'
 !macroend
+
+; Updates run the installer visibly so the cashier sees its progress bar.
+; Same finish page as electron-builder's default for a first install; during
+; an update it is skipped and Nabta reopens at once, with no click needed.
+!macro customFinishPage
+  Function StartApp
+    ${if} ${isUpdated}
+      StrCpy $1 "--updated"
+    ${else}
+      StrCpy $1 ""
+    ${endif}
+    ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
+  FunctionEnd
+
+  Function NabtaFinishPagePre
+    ${if} ${isUpdated}
+      Call StartApp
+      Abort
+    ${endif}
+  FunctionEnd
+
+  !define MUI_FINISHPAGE_RUN
+  !define MUI_FINISHPAGE_RUN_FUNCTION "StartApp"
+  !define MUI_PAGE_CUSTOMFUNCTION_PRE NabtaFinishPagePre
+  !insertmacro MUI_PAGE_FINISH
+!macroend

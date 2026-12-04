@@ -22,3 +22,10 @@ test("the backup shows a banner in interactive installs and removes it before an
   assert.ok(show > 0 && show < run && run < destroy && destroy < error, "banner must wrap only the backup command");
   assert.match(backup, /\$\{IfNot\} \$\{Silent\}\n\s*Banner::show/);
 });
+
+test("a visible update skips the finish page and reopens Nabta without a click", () => {
+  const finish = /!macro customFinishPage[\s\S]*?!macroend/.exec(nsh)?.[0] ?? "";
+  assert.match(finish, /Function NabtaFinishPagePre\n\s*\$\{if\} \$\{isUpdated\}\n\s*Call StartApp\n\s*Abort/);
+  assert.match(finish, /!define MUI_PAGE_CUSTOMFUNCTION_PRE NabtaFinishPagePre\n\s*!insertmacro MUI_PAGE_FINISH/);
+  assert.ok(finish.includes('${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"'), "first installs keep the normal run-after-finish option");
+});

@@ -70,7 +70,9 @@ export class SilentUpdateController {
     if (!this.pendingVersion || this.installing) return false;
     this.installing = true;
     try {
-      this.updater.quitAndInstall(true, true);
+      // Visible installer: the cashier sees its progress bar; the finish page
+      // is skipped during updates and the program reopens by itself.
+      this.updater.quitAndInstall(false, true);
       return true;
     } catch (error) {
       this.installing = false;
@@ -88,15 +90,22 @@ export class SilentUpdateController {
 export interface LaunchUpdaterLike extends UpdaterLike {
   checkForUpdates(): Promise<{ isUpdateAvailable?: boolean; updateInfo?: { version?: string } } | null | unknown>;
   downloadUpdate(): Promise<unknown>;
-  on(event: "download-progress", listener: (info: { percent: number }) => void): unknown;
+  on(event: "download-progress", listener: (info: UpdateProgress) => void): unknown;
   on(event: "update-downloaded", listener: (info: { version: string }) => void): unknown;
   on(event: "error", listener: (error: Error) => void): unknown;
   removeListener?(event: string, listener: (...args: never[]) => void): unknown;
 }
 
+export interface UpdateProgress {
+  percent: number;
+  transferred?: number;
+  total?: number;
+  bytesPerSecond?: number;
+}
+
 export interface LaunchUpdateScreen {
   show(version: string): void;
-  progress(percent: number): void;
+  progress(info: UpdateProgress): void;
   close(): void;
 }
 
@@ -147,12 +156,12 @@ export async function updateOnLaunch(updater: LaunchUpdaterLike, screen: LaunchU
     return false;
   }
   screen.show(version);
-  const onProgress = (info: { percent: number }) => screen.progress(info.percent);
+  const onProgress = (info: UpdateProgress) => screen.progress(info);
   updater.on("download-progress", onProgress);
   try {
     await withTimeout(updater.downloadUpdate(), options.downloadTimeoutMs ?? 15 * 60_000, "update download");
     log(`update ${version} ready at launch; installing now`);
-    updater.quitAndInstall(true, true);
+    updater.quitAndInstall(false, true);
     return true;
   } catch (error) {
     log("launch update could not be completed; opening the installed version", error);
@@ -164,6 +173,16 @@ export async function updateOnLaunch(updater: LaunchUpdaterLike, screen: LaunchU
   }
 }
 
+/** Arabic progress line, e.g. "جارٍ التنزيل 42% — 25.3 من 60.1 ميجابايت — 1.8 ميجابايت/ث". */
+export function updateProgressText(info: UpdateProgress): { percent: number; text: string } {
+  const percent = Math.max(0, Math.min(100, Math.round(Number(info.percent) || 0)));
+  const mb = (bytes: number) => (bytes / 1_048_576).toFixed(1);
+  const parts = [`جارٍ التنزيل ${percent}%`];
+  if (Number.isFinite(info.total) && (info.total ?? 0) > 0 && Number.isFinite(info.transferred)) parts.push(`${mb(info.transferred!)} من ${mb(info.total!)} ميجابايت`);
+  if (Number.isFinite(info.bytesPerSecond) && (info.bytesPerSecond ?? 0) > 0) parts.push(`${mb(info.bytesPerSecond!)} ميجابايت/ث`);
+  return { percent, text: parts.join(" — ") };
+}
+
 /** Shown only while an update is being installed. */
 export function updateScreenHtml(version: string): string {
   const safeVersion = version.replace(/[^0-9A-Za-z.\-+]/gu, "");
@@ -171,13 +190,16 @@ export function updateScreenHtml(version: string): string {
 <style>
   html,body{margin:0;height:100%;font-family:"Segoe UI",Tahoma,sans-serif;background:#f0fdf4;color:#14532d}
   main{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px;box-sizing:border-box}
+  .bar{width:100%;max-width:400px;height:14px;border-radius:999px;background:#dcfce7;overflow:hidden;border:1px solid #bbf7d0}
+  .bar>div{height:100%;width:0;background:linear-gradient(90deg,#16a34a,#22c55e);transition:width .3s ease}
   .spinner{width:46px;height:46px;border:5px solid #bbf7d0;border-top-color:#16a34a;border-radius:50%;animation:spin 1s linear infinite}
   h1{margin:0;font-size:22px} p{margin:0;font-size:15px;color:#166534}
   @keyframes spin{to{transform:rotate(360deg)}}
 </style></head><body><main>
-  <div class="spinner" role="progressbar" aria-label="جارٍ التحديث"></div>
+  <div class="spinner" aria-hidden="true"></div>
   <h1>جارٍ تحديث نبتة إلى الإصدار ${safeVersion}</h1>
-  <p id="nabta-update-progress" aria-live="polite"></p>
+  <div class="bar" role="progressbar" aria-label="تقدم التحديث" aria-valuemin="0" aria-valuemax="100"><div id="nabta-update-bar"></div></div>
+  <p id="nabta-update-progress" aria-live="polite">جارٍ تجهيز التحديث…</p>
   <p>بياناتك محفوظة. لا تُطفئ الجهاز؛ سيفتح البرنامج تلقائيًا بعد انتهاء التحديث.</p>
 </main></body></html>`;
 }
