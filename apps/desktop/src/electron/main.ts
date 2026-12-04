@@ -14,6 +14,7 @@ import { createComprehensiveReportWorkbook, createExpiryWorkbook, createInventor
 import { createLabelLayout, createLabelRasterHtml, createTsplGapCalibrationJob, createTsplNativeBarcodeJob, createTsplRasterJob, encodeXp233bTsplBitmap, type LabelPrinterProfile } from "./printing/label-engine.js";
 import { deliveryOrderHtml, formatQtyForReceipt, purchaseReceiptThermalHtml, receiptHtml } from "./printing/receipt-engine.js";
 import { PersistentWindowsRawSpooler } from "./printing/raw-spooler.js";
+import { SilentUpdateController, updateScreenHtml, type UpdaterLike } from "./auto-update.js";
 
 import { LOCAL_SERVER_PORT, LOCAL_SERVER_URL, resolveLocalConnection, type DesktopConfig } from "./local-connection.js";
 
@@ -36,6 +37,37 @@ const labelRawSpooler = new PersistentWindowsRawSpooler();
 const drawerRawSpooler = new PersistentWindowsRawSpooler();
 
 /** Start helpers in the background so the first sale is already fast. */
+let updateController: SilentUpdateController | null = null;
+
+/** Silent GitHub Releases updates for installed copies only. */
+async function startSilentUpdates(): Promise<void> {
+  if (!app.isPackaged || process.env.NODE_ENV === "test" || process.env.NABTA_DISABLE_AUTO_UPDATE === "1") return;
+  try {
+    const { default: electronUpdater } = await import("electron-updater");
+    updateController = new SilentUpdateController(electronUpdater.autoUpdater as unknown as UpdaterLike, {
+      log: (message, detail) => {
+        const line = `${new Date().toISOString()} ${message}${detail instanceof Error ? `: ${detail.message}` : ""}
+`;
+        void appendFile(resolve(app.getPath("userData"), "update.log"), line, "utf8").catch(() => undefined);
+      },
+    });
+    updateController.start();
+  } catch (error) {
+    console.error("[nabta-update] updater unavailable; continuing without automatic updates", error);
+  }
+}
+
+/** The only moment the cashier sees anything: while the update installs. */
+function showUpdateScreen(version: string): void {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+  const screen = new BrowserWindow({
+    width: 520, height: 300, resizable: false, minimizable: false, maximizable: false, closable: false,
+    frame: false, alwaysOnTop: true, center: true, show: true, skipTaskbar: false,
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+  });
+  void screen.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(updateScreenHtml(version))}`);
+}
+
 function warmHardwareHelpers(): void {
   if (hardwareSettings.receiptPrinterName) drawerRawSpooler.warmUp();
   if (hardwareSettings.barcodePrinterName && hardwareSettings.labelPrintTransport === "TSPL") labelRawSpooler.warmUp();
@@ -2186,6 +2218,7 @@ if (runEmbeddedServer) {
     // the UI appears immediately and starts/retries the bundled data service.
     await createWindow();
     if (process.env.NODE_ENV === "test") console.error("[nabta-e2e] desktop window created");
+    void startSilentUpdates();
   }).catch(async (error) => {
     console.error("[nabta-desktop] startup failed", error);
     await recordStartupDiagnostic("desktop-startup", error);
@@ -2199,17 +2232,26 @@ if (runEmbeddedServer) {
   });
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) void createWindow(); });
   app.on("before-quit", (event) => {
+    const pendingUpdate = updateController?.pendingUpdateVersion ?? null;
+    if (pendingUpdate && !quittingAfterHostStopped) showUpdateScreen(pendingUpdate);
+    updateController?.stop();
     appIsQuitting = true;
     void stopSerialScanner();
     stopMobilePrintQueue();
     discardReceiptPrintWindow();
     drawerRawSpooler.dispose();
     labelRawSpooler.dispose();
-    if (quittingAfterHostStopped || !localHostProcess) return;
+    if (quittingAfterHostStopped) return;
+    if (!localHostProcess) {
+      // No database process to stop: hand over to the installer right away.
+      if (pendingUpdate) { quittingAfterHostStopped = true; if (updateController?.installIfPending()) event.preventDefault(); }
+      return;
+    }
     event.preventDefault();
     void stopLocalHost().catch((error) => void recordStartupDiagnostic("local-host-shutdown", error)).finally(() => {
       quittingAfterHostStopped = true;
-      app.quit();
+      // The database is closed; only now may the installer replace files.
+      if (!updateController?.installIfPending()) app.quit();
     });
   });
   app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
