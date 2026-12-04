@@ -5,6 +5,7 @@ import {
   allocateReturnValue,
   calculateInventoryIssueValue,
   calculateLineMinor,
+  compileArabicFuzzyQuery,
   extractTokenVariants,
   matchesArabicGuessing,
   normalizeArabicSearch,
@@ -104,5 +105,74 @@ describe("Arabic search", () => {
   it("scores a short Arabic typo but rejects an unrelated product", () => {
     expect(scoreArabicFuzzyMatch("شيبسي بطاطس بالجبنة", "شبس")).toBeGreaterThanOrEqual(0.7);
     expect(scoreArabicFuzzyMatch("شيبسي بطاطس بالجبنة", "طماطم")).toBe(0);
+  });
+});
+
+// Reference copy of the original (pre-memoization) fuzzy scorer. The fast
+// compiled matcher must return bit-identical scores for every pair.
+function referenceFuzzyScore(text: string, query: string): number {
+  const isSub = (needle: string, haystack: string): boolean => {
+    let i = 0;
+    for (const ch of haystack) { if (ch === needle[i]) i += 1; if (i === needle.length) return true; }
+    return false;
+  };
+  const lev = (left: string, right: string, maximum: number): number => {
+    if (Math.abs(left.length - right.length) > maximum) return maximum + 1;
+    let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+    for (let row = 1; row <= left.length; row += 1) {
+      const current = [row];
+      let rowMinimum = current[0]!;
+      for (let column = 1; column <= right.length; column += 1) {
+        const value = Math.min(previous[column]! + 1, current[column - 1]! + 1, previous[column - 1]! + (left[row - 1] === right[column - 1] ? 0 : 1));
+        current.push(value);
+        rowMinimum = Math.min(rowMinimum, value);
+      }
+      if (rowMinimum > maximum) return maximum + 1;
+      previous = current;
+    }
+    return previous[right.length]!;
+  };
+  const normalizedText = normalizeArabicSearch(text);
+  const normalizedQuery = normalizeArabicSearch(query);
+  if (!normalizedText || !normalizedQuery || normalizedQuery.length < 3) return 0;
+  if (normalizedText.includes(normalizedQuery)) return 1;
+  const textTokens = normalizedText.split(/\s+/).filter((token) => token.length >= 2);
+  const queryTokens = normalizedQuery.split(/\s+/).filter((token) => token.length >= 3);
+  if (!textTokens.length || !queryTokens.length) return 0;
+  const tokenScores = queryTokens.map((queryToken) => {
+    const variants = extractTokenVariants(queryToken).filter((variant) => variant.length >= 3);
+    let best = 0;
+    for (const textToken of textTokens) for (const variant of variants) {
+      if (textToken.includes(variant) || variant.includes(textToken)) { best = Math.max(best, Math.min(variant.length, textToken.length) / Math.max(variant.length, textToken.length)); continue; }
+      if (isSub(variant, textToken) || isSub(textToken, variant)) { best = Math.max(best, 0.72 + 0.12 * Math.min(variant.length, textToken.length) / Math.max(variant.length, textToken.length)); continue; }
+      const length = Math.max(variant.length, textToken.length);
+      const maxDistance = length <= 4 ? 1 : length <= 8 ? 2 : 3;
+      const distance = lev(variant, textToken, maxDistance);
+      if (distance <= maxDistance) best = Math.max(best, 1 - distance / length);
+    }
+    return best;
+  });
+  const average = tokenScores.reduce((sum, score) => sum + score, 0) / tokenScores.length;
+  const strongest = Math.max(...tokenScores);
+  if (queryTokens.length === 1) return strongest >= 0.7 ? strongest : 0;
+  return strongest >= 0.82 && average >= 0.52 ? average : 0;
+}
+
+describe("compiled fuzzy matcher", () => {
+  const texts = [
+    "شيبسي بطاطس بالجبنة", "اكياس بيضة صغيرة", "زيت عباد الشمس كريستال 1 لتر", "لبن جهينة كامل الدسم",
+    "بسكويت شاي ماري", "مكرونة الملكة اسباجتي", "صابون لوكس", "أرز الضحى مصري 5 كيلو", "قهوة بن محوج", "x",
+    "", "عصير جهينه مانجو", "جبنه رومي المراعي", "بيبسي كانز", "كيس ابيض كبير",
+  ];
+  const queries = ["شبس", "طماطم", "كيس ابيض", "بسكوتت", "زيت كرستال", "لبن جهينه", "الضحي ارز", "مكرونه", "قهوه بن", "اب", "بالجبنه", "عصيرر مانجا", "1 لتر"];
+  it("matches the reference scorer exactly for every text/query pair", () => {
+    for (const query of queries) {
+      const compiled = compileArabicFuzzyQuery(query);
+      for (const text of texts) {
+        const expected = referenceFuzzyScore(text, query);
+        expect(scoreArabicFuzzyMatch(text, query), `${text} / ${query}`).toBe(expected);
+        expect(compiled(normalizeArabicSearch(text)), `${text} / ${query} (compiled)`).toBe(expected);
+      }
+    }
   });
 });

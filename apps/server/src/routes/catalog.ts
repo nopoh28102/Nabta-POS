@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { archiveProductRequestSchema, attachNumericBarcodeRequestSchema, createProductRequestSchema, productCsvImportRequestSchema, productExportRequestSchema, quoteRequestSchema, updateProductPriceRequestSchema, updateProductRequestSchema } from "@nabta/contracts";
-import { allocateInvoiceDiscount, calculateInventoryIssueValue, calculateLineMinor, extractTokenVariants, normalizeArabicSearch, scoreArabicFuzzyMatch, toSafeNumber } from "@nabta/domain";
+import { allocateInvoiceDiscount, calculateInventoryIssueValue, calculateLineMinor, compileArabicFuzzyQuery, extractTokenVariants, normalizeArabicSearch, splitFuzzyTextTokens, toSafeNumber } from "@nabta/domain";
 import type { Database } from "../db.js";
 import { transaction } from "../db.js";
 import { ApiError } from "../errors.js";
@@ -193,6 +193,65 @@ function csvCell(value: string | number): string {
   return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
 }
 
+interface FuzzyIndexEntry {
+  id: string;
+  name: string;
+  category: string;
+  unitKind: string;
+  normalizedText: string;
+  tokens: string[];
+}
+
+interface FuzzyIndex {
+  fingerprint: string;
+  loadedAt: number;
+  entries: FuzzyIndexEntry[];
+}
+
+// The fuzzy fallback used to load and re-normalize the whole catalog on every
+// misspelled search (~600 ms for 12k products on PGlite, blocking the single
+// database connection for checkout too). The pre-normalized index is reused
+// until the product table fingerprint changes. Every product write updates
+// `updated_at`, and inserts/deletes change the count; the max age bounds any
+// staleness from concurrent Postgres transactions. Only suggestions use this
+// cache: prices, stock and totals are always read fresh from the database.
+const FUZZY_INDEX_MAX_AGE_MS = 60_000;
+// Same ordering as localeCompare(…, "ar-EG") without building a collator per comparison.
+const arabicCollator = new Intl.Collator("ar-EG");
+const fuzzyIndexes = new WeakMap<Database, FuzzyIndex>();
+const fuzzyIndexLoads = new WeakMap<Database, Promise<FuzzyIndex>>();
+
+async function loadFuzzyIndex(db: Database): Promise<FuzzyIndex> {
+  const fingerprintRow = await db.query<{ fingerprint: string }>(
+    "SELECT count(*)::text || ':' || COALESCE(max(updated_at)::text, '') AS fingerprint FROM products",
+  );
+  const fingerprint = fingerprintRow.rows[0]?.fingerprint ?? "";
+  const cached = fuzzyIndexes.get(db);
+  if (cached && cached.fingerprint === fingerprint && Date.now() - cached.loadedAt < FUZZY_INDEX_MAX_AGE_MS) return cached;
+  const pending = fuzzyIndexLoads.get(db);
+  if (pending) return pending;
+  const load = (async () => {
+    const candidates = await db.query<FuzzyCatalogCandidate & { unit_kind: string }>(`
+      SELECT p.id, p.name_ar, p.search_name, COALESCE(p.description, '') AS description,
+             p.category, p.unit_kind::text AS unit_kind, COALESCE(p.sku, '') AS sku
+      FROM products p
+      WHERE p.active
+    `);
+    const index: FuzzyIndex = {
+      fingerprint,
+      loadedAt: Date.now(),
+      entries: candidates.rows.map((candidate) => {
+        const normalizedText = normalizeArabicSearch([candidate.search_name, candidate.name_ar, candidate.description, candidate.category, candidate.sku].join(" "));
+        return { id: candidate.id, name: candidate.name_ar, category: candidate.category, unitKind: candidate.unit_kind, normalizedText, tokens: splitFuzzyTextTokens(normalizedText) };
+      }),
+    };
+    fuzzyIndexes.set(db, index);
+    return index;
+  })();
+  fuzzyIndexLoads.set(db, load);
+  try { return await load; } finally { fuzzyIndexLoads.delete(db); }
+}
+
 async function findFuzzyCatalogProductIds(
   db: Database,
   input: { query: string; category: string; unitKind: "PIECE" | "WEIGHT" | "" },
@@ -200,29 +259,47 @@ async function findFuzzyCatalogProductIds(
   const normalized = normalizeArabicSearch(input.query);
   if (normalized.length < 3 || /^[0-9]+$/.test(normalized)) return [];
 
-  const candidates = await db.query<FuzzyCatalogCandidate>(`
-    SELECT p.id, p.name_ar, p.search_name, COALESCE(p.description, '') AS description,
-           p.category, COALESCE(p.sku, '') AS sku
-    FROM products p
-    WHERE p.active
-      AND ($1 = '' OR p.category = $1)
-      AND ($2 = '' OR p.unit_kind::text = $2)
-  `, [input.category, input.unitKind]);
-
-  return candidates.rows
-    .map((candidate) => ({
-      id: candidate.id,
-      name: candidate.name_ar,
-      score: scoreArabicFuzzyMatch(
-        [candidate.search_name, candidate.name_ar, candidate.description, candidate.category, candidate.sku].join(" "),
-        normalized,
-      ),
-    }))
-    .filter((candidate) => candidate.score >= 0.7)
-    .sort((left, right) => right.score - left.score || left.name.localeCompare(right.name, "ar-EG"))
+  const index = await loadFuzzyIndex(db);
+  const score = compileArabicFuzzyQuery(normalized);
+  const matches: Array<{ id: string; name: string; score: number }> = [];
+  for (const entry of index.entries) {
+    if (input.category && entry.category !== input.category) continue;
+    if (input.unitKind && entry.unitKind !== input.unitKind) continue;
+    const value = score(entry.normalizedText, entry.tokens);
+    if (value >= 0.7) matches.push({ id: entry.id, name: entry.name, score: value });
+  }
+  return matches
+    .sort((left, right) => right.score - left.score || arabicCollator.compare(left.name, right.name))
     .slice(0, 24)
     .map((candidate) => candidate.id);
 }
+
+// Shared projection for catalog pages. Expects CTEs `terminal_context`
+// (warehouse of the requesting terminal) and `paged_products`
+// (id, name_ar, cursor_rank) to be defined by the caller.
+const CATALOG_PROJECTION_SQL = `
+      SELECT p.id, p.name_ar, p.description, p.category, p.unit_kind, p.weight_unit, p.price_minor, p.carton_price_minor, p.carton_contents_unit, p.retail_package_size, p.retail_package_price_minor, p.retail_package_unit, p.retail_package_label, p.wholesale_price_minor, p.purchase_pack_size, p.reorder_level_milli,
+             COALESCE(sb.qty_milli, 0) AS qty_milli,
+             COALESCE(sb.version, 0) AS stock_version,
+             sb.warehouse_id, matched.cursor_rank,
+             COALESCE(array_agg(pb.barcode ORDER BY pb.barcode) FILTER (WHERE pb.barcode IS NOT NULL), '{}') AS barcodes,
+             COALESCE(jsonb_agg(jsonb_build_object('barcode', pb.barcode, 'saleUnit', pb.sale_unit) ORDER BY pb.barcode) FILTER (WHERE pb.barcode IS NOT NULL), '[]'::jsonb) AS barcode_mappings,
+             (
+               SELECT ref.barcode
+               FROM product_barcodes reference_barcode
+               JOIN product_reference_catalog ref ON ref.barcode = reference_barcode.barcode
+               WHERE reference_barcode.product_id = p.id AND ref.image_asset_path IS NOT NULL
+               ORDER BY reference_barcode.created_at, ref.barcode
+               LIMIT 1
+             ) AS image_barcode
+      FROM paged_products matched
+      JOIN products p ON p.id = matched.id
+      JOIN terminal_context t ON true
+      LEFT JOIN stock_balances sb ON sb.product_id = p.id AND sb.warehouse_id = t.warehouse_id
+      LEFT JOIN product_barcodes pb ON pb.product_id = p.id
+      GROUP BY p.id, sb.qty_milli, sb.warehouse_id, sb.version, matched.cursor_rank, matched.name_ar, matched.id
+      ORDER BY matched.cursor_rank, matched.name_ar, matched.id
+`;
 
 export function registerCatalogRoutes(app: FastifyInstance, db: Database): void {
   app.post("/v1/product-barcodes/generate", async (request) => {
@@ -637,23 +714,66 @@ export function registerCatalogRoutes(app: FastifyInstance, db: Database): void 
       params[fuzzyProductIdsIdx - 1] = await findFuzzyCatalogProductIds(db, { query, category, unitKind });
     }
 
+    const toCatalogProduct = (row: CatalogRow) => ({
+        id: row.id, warehouseId: row.warehouse_id, nameAr: row.name_ar, description: row.description, category: row.category, unitKind: row.unit_kind, weightUnit: row.weight_unit,
+        priceMinor: row.price_minor, ...(row.carton_price_minor ? { cartonPriceMinor: row.carton_price_minor } : {}), ...(row.carton_contents_unit ? { cartonContentsUnit: row.carton_contents_unit } : {}), ...(row.retail_package_size && row.retail_package_price_minor && row.retail_package_unit ? { retailPackage: { unitsPerPackage: row.retail_package_size, packagePriceMinor: row.retail_package_price_minor, contentsUnit: row.retail_package_unit, ...(row.retail_package_label !== "PACKAGE" && row.retail_package_label ? { label: row.retail_package_label } : {}) } } : {}), ...(auth.permissions.has("VIEW_COST") ? { wholesalePriceMinor: row.wholesale_price_minor } : {}), purchasePackSize: row.purchase_pack_size, availableQtyMilli: row.qty_milli, reorderLevelMilli: row.reorder_level_milli,
+        barcodes: row.barcodes, barcodeMappings: row.barcode_mappings, ...(row.image_barcode ? { imageBarcode: row.image_barcode } : {}), version: row.stock_version,
+    });
+    // Barcode scanner fast path: a full numeric barcode that exists resolves
+    // through the unique barcode index only (no catalog scan). The scanned
+    // product is what the cashier expects; any other textual/SKU match is
+    // irrelevant for a complete scan. Unknown codes fall through unchanged.
+    // Fetches one keyset page for an already-resolved set of product ids
+    // through the primary key, without rescanning the whole catalog.
+    // `firstTokenPrefix` reproduces the keyset query's rank 3 (first word
+    // prefix) for fuzzy candidates that did not match every word.
+    const fetchPageByIds = (productIds: string[], rank: number, firstTokenPrefix = "") => db.query<CatalogRow>(`
+      WITH terminal_context AS (
+        SELECT warehouse_id FROM terminals WHERE id = $1
+      ),
+      ranked_products AS (
+        SELECT p.id, p.name_ar,
+               CASE WHEN $6 <> '' AND p.search_name LIKE $6 THEN 3 ELSE $3::int END AS cursor_rank
+        FROM products p
+        WHERE p.id = ANY($2::uuid[])
+          AND p.active
+          AND ($4 = '' OR p.category = $4)
+          ${unitKindCondition}
+      ),
+      paged_products AS (
+        SELECT * FROM ranked_products
+        ORDER BY cursor_rank, name_ar, id
+        LIMIT $5
+      )
+      ${CATALOG_PROJECTION_SQL}
+    `, [auth.terminalId, productIds, rank, category, limit + 1, firstTokenPrefix]);
+    if (!cursor && /^[0-9]{6,}$/.test(query)) {
+      const barcodeHits = await db.query<{ product_id: string }>(
+        "SELECT product_id FROM product_barcodes WHERE barcode IN ($1, '0' || $1, CASE WHEN $1 LIKE '0%' THEN substring($1 from 2) END)",
+        [query],
+      );
+      if (barcodeHits.rows.length > 0) {
+        const exact = await fetchPageByIds(barcodeHits.rows.map((row) => row.product_id), 0);
+        if (exact.rows.length > 0) return { products: exact.rows.slice(0, limit).map(toCatalogProduct), hasMore: false };
+      }
+    }
+
     const catalogSql = `
       WITH terminal_context AS (
         SELECT warehouse_id FROM terminals WHERE id = $1
+      ),
+      -- Resolved once through the unique barcode index instead of a
+      -- correlated EXISTS per product row (O(1) vs O(catalog size)).
+      exact_barcode_products AS (
+        SELECT product_id FROM product_barcodes
+        WHERE $2 <> ''
+          AND barcode IN ($2, '0' || $2, CASE WHEN $2 LIKE '0%' THEN substring($2 from 2) END)
       ),
       matched_products AS (
         SELECT p.id, p.name_ar,
           CASE
             WHEN $2 = '' THEN 1
-            WHEN EXISTS (
-              SELECT 1 FROM product_barcodes exact_barcode
-              WHERE exact_barcode.product_id = p.id
-                AND (
-                  exact_barcode.barcode = $2
-                  OR ($2 <> '' AND exact_barcode.barcode = '0' || $2)
-                  OR ($2 LIKE '0%' AND exact_barcode.barcode = substring($2 from 2))
-                )
-            ) THEN 0
+            WHEN p.id IN (SELECT product_id FROM exact_barcode_products) THEN 0
             WHEN $3 <> '' AND p.search_name LIKE $${normalizedPrefixIdx} THEN 1
             WHEN $3 <> '' AND p.search_name LIKE $${wordPrefixIdx} THEN 2
             WHEN $${firstTokenPrefixIdx} <> '' AND p.search_name LIKE $${firstTokenPrefixIdx} THEN 3
@@ -664,15 +784,7 @@ export function registerCatalogRoutes(app: FastifyInstance, db: Database): void 
         WHERE p.active
           AND (
             $2 = ''
-            OR EXISTS (
-              SELECT 1 FROM product_barcodes exact_barcode
-              WHERE exact_barcode.product_id = p.id
-                AND (
-                  exact_barcode.barcode = $2
-                  OR ($2 <> '' AND exact_barcode.barcode = '0' || $2)
-                  OR ($2 LIKE '0%' AND exact_barcode.barcode = substring($2 from 2))
-                )
-            )
+            OR p.id IN (SELECT product_id FROM exact_barcode_products)
             OR lower(COALESCE(p.sku, '')) LIKE lower($2) || '%'
             OR lower(COALESCE(p.sku, '')) LIKE 'catalog:' || lower($2) || '%'
             OR ($2 <> '' AND lower(COALESCE(p.sku, '')) LIKE 'catalog:0' || lower($2) || '%')
@@ -690,44 +802,24 @@ export function registerCatalogRoutes(app: FastifyInstance, db: Database): void 
         ORDER BY cursor_rank, name_ar, id
         LIMIT $${limitIdx}
       )
-      SELECT p.id, p.name_ar, p.description, p.category, p.unit_kind, p.weight_unit, p.price_minor, p.carton_price_minor, p.carton_contents_unit, p.retail_package_size, p.retail_package_price_minor, p.retail_package_unit, p.retail_package_label, p.wholesale_price_minor, p.purchase_pack_size, p.reorder_level_milli,
-             COALESCE(sb.qty_milli, 0) AS qty_milli,
-             COALESCE(sb.version, 0) AS stock_version,
-             sb.warehouse_id, matched.cursor_rank,
-             COALESCE(array_agg(pb.barcode ORDER BY pb.barcode) FILTER (WHERE pb.barcode IS NOT NULL), '{}') AS barcodes,
-             COALESCE(jsonb_agg(jsonb_build_object('barcode', pb.barcode, 'saleUnit', pb.sale_unit) ORDER BY pb.barcode) FILTER (WHERE pb.barcode IS NOT NULL), '[]'::jsonb) AS barcode_mappings,
-             (
-               SELECT ref.barcode
-               FROM product_barcodes reference_barcode
-               JOIN product_reference_catalog ref ON ref.barcode = reference_barcode.barcode
-               WHERE reference_barcode.product_id = p.id AND ref.image_asset_path IS NOT NULL
-               ORDER BY reference_barcode.created_at, ref.barcode
-               LIMIT 1
-             ) AS image_barcode
-      FROM paged_products matched
-      JOIN products p ON p.id = matched.id
-      JOIN terminal_context t ON true
-      LEFT JOIN stock_balances sb ON sb.product_id = p.id AND sb.warehouse_id = t.warehouse_id
-      LEFT JOIN product_barcodes pb ON pb.product_id = p.id
-      GROUP BY p.id, sb.qty_milli, sb.warehouse_id, sb.version, matched.cursor_rank, matched.name_ar, matched.id
-      ORDER BY matched.cursor_rank, matched.name_ar, matched.id
+      ${CATALOG_PROJECTION_SQL}
     `;
     let result = await db.query<CatalogRow>(catalogSql, params);
     if (!cursor && result.rows.length === 0) {
       const fuzzyProductIds = await findFuzzyCatalogProductIds(db, { query, category, unitKind });
       if (fuzzyProductIds.length > 0) {
-        params[fuzzyProductIdsIdx - 1] = fuzzyProductIds;
-        result = await db.query<CatalogRow>(catalogSql, params);
+        // The text/barcode/SKU conditions matched nothing, so every row of the
+        // rerun is a fuzzy candidate: rank 3 when its name starts with the
+        // first word, otherwise rank 5 (ranks 0-2 imply a first-run match). Fetch them
+        // by primary key instead of rescanning the catalog. Later pages carry a
+        // rank-5 cursor and keep using the full keyset query unchanged.
+        result = await fetchPageByIds(fuzzyProductIds, 5, tokens[0] ? `${tokens[0]}%` : "");
       }
     }
     const pageRows = result.rows.slice(0, limit);
     const lastRow = pageRows.at(-1);
     return {
-      products: pageRows.map((row) => ({
-        id: row.id, warehouseId: row.warehouse_id, nameAr: row.name_ar, description: row.description, category: row.category, unitKind: row.unit_kind, weightUnit: row.weight_unit,
-        priceMinor: row.price_minor, ...(row.carton_price_minor ? { cartonPriceMinor: row.carton_price_minor } : {}), ...(row.carton_contents_unit ? { cartonContentsUnit: row.carton_contents_unit } : {}), ...(row.retail_package_size && row.retail_package_price_minor && row.retail_package_unit ? { retailPackage: { unitsPerPackage: row.retail_package_size, packagePriceMinor: row.retail_package_price_minor, contentsUnit: row.retail_package_unit, ...(row.retail_package_label !== "PACKAGE" && row.retail_package_label ? { label: row.retail_package_label } : {}) } } : {}), ...(auth.permissions.has("VIEW_COST") ? { wholesalePriceMinor: row.wholesale_price_minor } : {}), purchasePackSize: row.purchase_pack_size, availableQtyMilli: row.qty_milli, reorderLevelMilli: row.reorder_level_milli,
-        barcodes: row.barcodes, barcodeMappings: row.barcode_mappings, ...(row.image_barcode ? { imageBarcode: row.image_barcode } : {}), version: row.stock_version,
-      })),
+      products: pageRows.map(toCatalogProduct),
       hasMore: result.rows.length > limit,
       ...(result.rows.length > limit && lastRow ? { nextCursor: encodeCatalogCursor(lastRow) } : {}),
     };

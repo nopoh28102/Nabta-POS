@@ -5,6 +5,13 @@ import { transaction } from "../db.js";
 import { requirePermission } from "../auth.js";
 import { ApiError } from "../errors.js";
 import { audit } from "../audit.js";
+import { optionalIdempotencyKey, runIdempotent } from "../idempotency.js";
+
+/** A closed month is final: nothing may be posted into it afterwards. */
+async function assertMonthOpen(client: { query: Database["query"] }, month: string): Promise<void> {
+  const closed = await client.query("SELECT 1 FROM financial_period_closures WHERE period_month = $1::date", [`${month}-01`]);
+  if (closed.rows[0]) throw new ApiError(409, "FINANCIAL_PERIOD_CLOSED", `شهر ${month} مُقفل ماليًا؛ لا يمكن تسجيل حركات عليه`);
+}
 
 function monthBounds(month: string): { from: string; to: string } {
   const from = `${month}-01`;
@@ -55,7 +62,9 @@ export function registerPayrollRoutes(app: FastifyInstance, db: Database): void 
     const auth = requirePermission(request, "VIEW_PROFIT");
     const body = payrollEntryRequestSchema.parse(request.body);
     const netMinor = body.baseMinor + body.overtimeMinor + body.bonusMinor - body.deductionMinor - body.advanceMinor;
-    const result = await transaction(db, async (client) => {
+    const idempotencyKey = optionalIdempotencyKey(request.headers["idempotency-key"]);
+    const result = await transaction(db, (client) => runIdempotent(client, auth.userId, idempotencyKey, body, async () => {
+      await assertMonthOpen(client as never, body.payrollMonth);
       const employee = await client.query<{ id: string }>("SELECT id FROM users WHERE id = $1 AND active FOR UPDATE", [body.employeeUserId]);
       if (!employee.rows[0]) throw new ApiError(422, "EMPLOYEE_NOT_ACTIVE", "الموظف غير موجود أو غير نشط");
       let cashMovementId: string | null = null;
@@ -75,7 +84,7 @@ export function registerPayrollRoutes(app: FastifyInstance, db: Database): void 
       `, [body.employeeUserId, `${body.payrollMonth}-01`, body.baseMinor, body.overtimeMinor, body.bonusMinor, body.deductionMinor, body.advanceMinor, netMinor, body.paymentMethod, cashMovementId, body.paidOn, body.note ?? null, auth.userId]);
       await audit(client, auth, "PAYROLL_POSTED", "payroll_entry", saved.rows[0]!.id, { employeeUserId: body.employeeUserId, payrollMonth: body.payrollMonth, netMinor, paymentMethod: body.paymentMethod }, body.note);
       return { id: saved.rows[0]!.id, netMinor, createdAt: saved.rows[0]!.created_at.toISOString() };
-    });
+    }));
     return reply.status(201).send(result);
   });
 
@@ -94,11 +103,22 @@ export function registerPayrollRoutes(app: FastifyInstance, db: Database): void 
     const body = financialMonthCloseRequestSchema.parse(request.body);
     const { from, to } = monthBounds(body.month);
     const closed = await transaction(db, async (client) => {
-      const summary = await client.query<{ net_sales_minor: number; payroll_minor: number; expenses_minor: number }>(`
-        SELECT
-          COALESCE((SELECT sum(total_minor) FROM sales WHERE (posted_at AT TIME ZONE 'Africa/Cairo')::date >= $1::date AND (posted_at AT TIME ZONE 'Africa/Cairo')::date < $2::date), 0)::bigint net_sales_minor,
+      // Closing a month that is still running would freeze a summary that
+      // later sales, returns and expenses silently invalidate.
+      const today = await client.query<{ month: string }>("SELECT to_char((now() AT TIME ZONE 'Africa/Cairo')::date, 'YYYY-MM') AS month");
+      if (body.month >= today.rows[0]!.month) throw new ApiError(422, "FINANCIAL_PERIOD_NOT_ENDED", "لا يمكن إقفال شهر لم ينتهِ بعد؛ أقفل الشهر بعد انتهائه");
+      const already = await client.query("SELECT 1 FROM financial_period_closures WHERE period_month = $1::date FOR UPDATE", [`${body.month}-01`]);
+      if (already.rows[0]) throw new ApiError(409, "FINANCIAL_PERIOD_ALREADY_CLOSED", `شهر ${body.month} مُقفل بالفعل`);
+      const summary = await client.query<{ gross_sales_minor: number; returns_minor: number; net_sales_minor: number; payroll_minor: number; expenses_minor: number }>(`
+        WITH totals AS (
+          SELECT
+            COALESCE((SELECT sum(total_minor) FROM sales WHERE posted_at >= ($1::date - 1)::timestamptz AND posted_at < ($2::date + 1)::timestamptz AND (posted_at AT TIME ZONE 'Africa/Cairo')::date >= $1::date AND (posted_at AT TIME ZONE 'Africa/Cairo')::date < $2::date), 0)::bigint gross_sales_minor,
+            COALESCE((SELECT sum(total_refund_minor) FROM sale_returns WHERE posted_at >= ($1::date - 1)::timestamptz AND posted_at < ($2::date + 1)::timestamptz AND (posted_at AT TIME ZONE 'Africa/Cairo')::date >= $1::date AND (posted_at AT TIME ZONE 'Africa/Cairo')::date < $2::date), 0)::bigint returns_minor
+        )
+        SELECT totals.gross_sales_minor, totals.returns_minor, (totals.gross_sales_minor - totals.returns_minor)::bigint net_sales_minor,
           COALESCE((SELECT sum(net_minor) FROM payroll_entries WHERE payroll_month >= $1::date AND payroll_month < $2::date), 0)::bigint payroll_minor,
           COALESCE((SELECT sum(amount_minor) FROM cash_movements WHERE type = 'EXPENSE' AND (occurred_at AT TIME ZONE 'Africa/Cairo')::date >= $1::date AND (occurred_at AT TIME ZONE 'Africa/Cairo')::date < $2::date), 0)::bigint expenses_minor
+        FROM totals
       `, [from, to]);
       const saved = await client.query<{ id: string; closed_at: Date }>(`
         INSERT INTO financial_period_closures(period_month, closed_by_user_id, summary, note)

@@ -1,0 +1,52 @@
+name: Nabta offline Windows — validation artifact
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - "apps/server/**"
+      - "packages/**"
+      - "migrations/**"
+      - "scripts/**"
+      - "tests/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/local-windows-build.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-local-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.6.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @nabta/domain build
+      - run: pnpm --filter @nabta/contracts build
+      - run: pnpm typecheck
+      - name: Verify installer safety
+        run: node --test tests/local-installer.test.mjs tests/signpath-release.test.mjs tests/local-connection.test.mjs tests/embedded-local-runtime-safety.test.mjs tests/embedded-local-runtime-pglite.test.mjs
+      - name: Check backup against disposable Windows files
+        shell: powershell
+        run: "& ./tests/local-installer-backup.test.ps1"
+      - name: Build and verify the local installer
+        run: pnpm package:win
+      - name: Test packaged loopback runtime
+        run: node --test tests/local-bundle-smoke.test.mjs
+      - name: Upload unsigned QA artifact (not for public deployment)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nabta-POS-local-windows-unsigned
+          path: apps/desktop/release/Nabta-POS-*-x64.exe
+          if-no-files-found: error
+          retention-days: 7

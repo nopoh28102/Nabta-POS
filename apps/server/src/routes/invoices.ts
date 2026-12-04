@@ -31,11 +31,11 @@ export function registerInvoiceRoutes(app: FastifyInstance, db: Database): void 
 
       if (from) {
         values.push(from);
-        salesConditions += ` AND (s.posted_at AT TIME ZONE 'Africa/Cairo')::date >= $${values.length}::date`;
+        salesConditions += ` AND (s.posted_at AT TIME ZONE 'Africa/Cairo')::date >= $${values.length}::date AND s.posted_at >= ($${values.length}::date - 1)::timestamptz`;
       }
       if (to) {
         values.push(to);
-        salesConditions += ` AND (s.posted_at AT TIME ZONE 'Africa/Cairo')::date <= $${values.length}::date`;
+        salesConditions += ` AND (s.posted_at AT TIME ZONE 'Africa/Cairo')::date <= $${values.length}::date AND s.posted_at < ($${values.length}::date + 2)::timestamptz`;
       }
       if (query) {
         values.push(query);
@@ -83,11 +83,11 @@ export function registerInvoiceRoutes(app: FastifyInstance, db: Database): void 
 
       if (from) {
         values.push(from);
-        purchaseConditions += ` AND (pr.posted_at AT TIME ZONE 'Africa/Cairo')::date >= $${values.length}::date`;
+        purchaseConditions += ` AND (pr.posted_at AT TIME ZONE 'Africa/Cairo')::date >= $${values.length}::date AND pr.posted_at >= ($${values.length}::date - 1)::timestamptz`;
       }
       if (to) {
         values.push(to);
-        purchaseConditions += ` AND (pr.posted_at AT TIME ZONE 'Africa/Cairo')::date <= $${values.length}::date`;
+        purchaseConditions += ` AND (pr.posted_at AT TIME ZONE 'Africa/Cairo')::date <= $${values.length}::date AND pr.posted_at < ($${values.length}::date + 2)::timestamptz`;
       }
       if (query) {
         values.push(query);

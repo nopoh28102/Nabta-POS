@@ -34,6 +34,16 @@ export function buildApp(config: AppConfig, db: Database, options: { logger?: bo
   });
   app.setErrorHandler(errorHandler);
   app.addHook("onRequest", async (request) => {
+    if (config.NABTA_LOCAL_MODE === "1") {
+      const pathname = request.url.split("?")[0] ?? "";
+      if (pathname.startsWith("/v1/cloud-migration/") ||
+          pathname === "/v1/terminals/enroll" ||
+          (pathname.startsWith("/v1/payments/") && request.method !== "GET") ||
+          (pathname.startsWith("/v1/commerce/") && !pathname.startsWith("/v1/commerce/admin/"))) {
+        throw new ApiError(403, "LOCAL_ONLY", "الاتصالات الخارجية غير متاحة في النسخة المحلية.");
+      }
+      return;
+    }
     if (!config.TERMINAL_RELAY_SHARED_SECRET) return;
     const host = request.hostname.toLowerCase();
     if (host === "127.0.0.1" || host === "localhost" || host === "::1") return;
@@ -49,9 +59,8 @@ export function buildApp(config: AppConfig, db: Database, options: { logger?: bo
   });
   installAuth(app, db);
   app.get("/v1/health", async () => {
-    const database = await db.query<{ now: Date }>("SELECT now()");
-    const setup = await db.query<{ setup_completed: boolean }>("SELECT setup_completed FROM system_state WHERE singleton");
-    return { status: "ok", databaseTime: database.rows[0]!.now.toISOString(), setupCompleted: setup.rows[0]?.setup_completed ?? false, version: "0.1.0" };
+    const database = await db.query<{ now: Date; setup_completed: boolean }>("SELECT now(), EXISTS (SELECT 1 FROM system_state WHERE singleton AND setup_completed) AS setup_completed");
+    return { status: "ok", databaseTime: database.rows[0]!.now.toISOString(), setupCompleted: database.rows[0]?.setup_completed ?? false, version: "0.1.0", ...(config.NABTA_LOCAL_MODE === "1" && process.env.NABTA_LOCAL_HOST_INSTANCE_ID ? { localHostInstanceId: process.env.NABTA_LOCAL_HOST_INSTANCE_ID } : {}) };
   });
   registerSetupRoutes(app, db, config);
   registerTerminalEnrollmentRoutes(app, db, config);

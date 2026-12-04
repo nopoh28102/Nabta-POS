@@ -6,6 +6,7 @@ import { ApiError } from "../errors.js";
 import { requireAuth, requirePermission } from "../auth.js";
 import { audit } from "../audit.js";
 import { verifyPassword } from "../security.js";
+import { optionalIdempotencyKey, runIdempotent } from "../idempotency.js";
 
 interface ShiftRow {
   id: string;
@@ -101,7 +102,8 @@ async function expectedCash(client: { query: Database["query"] }, shiftId: strin
     FROM shifts s WHERE s.id = $1
   `, [shiftId]);
   if (!result.rows[0]) throw new ApiError(404, "SHIFT_NOT_FOUND", "الوردية غير موجودة");
-  return result.rows[0].expected;
+  // sum() over bigint arrives as a string; callers and the API expect a number.
+  return Number(result.rows[0].expected);
 }
 
 export function registerShiftRoutes(app: FastifyInstance, db: Database): void {
@@ -132,7 +134,9 @@ export function registerShiftRoutes(app: FastifyInstance, db: Database): void {
   app.post<{ Params: { id: string } }>("/v1/shifts/:id/cash-movements", async (request, reply) => {
     const auth = requirePermission(request, "CASH_MOVE");
     const body = cashMovementRequestSchema.parse(request.body);
-    const response = await transaction(db, async (client) => {
+    // A double click or a retried request must not record the same expense twice.
+    const idempotencyKey = optionalIdempotencyKey(request.headers["idempotency-key"]);
+    const response = await transaction(db, (client) => runIdempotent(client, auth.userId, idempotencyKey, { shiftId: request.params.id, ...body }, async () => {
       const shift = await client.query<ShiftRow>("SELECT * FROM shifts WHERE id = $1 AND terminal_id = $2 FOR UPDATE", [request.params.id, auth.terminalId]);
       if (!shift.rows[0] || shift.rows[0].status !== "OPEN") throw new ApiError(409, "SHIFT_CLOSED", "لا يمكن تسجيل حركة على وردية مغلقة");
       if (body.type !== "DEPOSIT" && body.amountMinor > await expectedCash(client as never, request.params.id)) {
@@ -160,7 +164,7 @@ export function registerShiftRoutes(app: FastifyInstance, db: Database): void {
         type: body.type, amountMinor: body.amountMinor, expenseCategory: body.expenseCategory ?? null, consumption: body.consumption ?? null,
       }, body.reason);
       return { id: movement.rows[0]!.id, occurredAt: movement.rows[0]!.occurred_at.toISOString() };
-    });
+    }));
     return reply.status(201).send(response);
   });
 
