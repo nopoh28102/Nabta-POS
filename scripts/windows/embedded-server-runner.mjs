@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
@@ -16,6 +16,46 @@ const dataDir = localMode ? path.join(localRoot, "pglite") : path.join(programDa
 const backupDir = process.env.BACKUP_DIR
   ? path.resolve(process.env.BACKUP_DIR)
   : (localMode ? path.join(localRoot, "backups") : path.join(programData, "Nabta", "backups"));
+// Used when the preferred folder cannot be written, e.g. Windows Defender
+// "Controlled folder access" blocks unknown apps from Documents. It lives
+// beside (not inside) the live database in the app's own data folder.
+const fallbackBackupDir = localMode ? path.join(localRoot, "backups") : path.join(programData, "Nabta", "backups");
+const resolvedBackupSubdirs = new Map();
+
+async function probeWritableDir(dir) {
+  await mkdir(dir, { recursive: true });
+  // mkdir can succeed on an existing folder while file creation is still
+  // blocked, so prove that a file can actually be created and removed.
+  const probe = path.join(dir, `.nabta-write-test-${process.pid}-${randomUUID()}`);
+  await writeFile(probe, "ok", { flag: "wx", mode: 0o600 });
+  await rm(probe, { force: true });
+}
+
+/**
+ * Returns a writable folder for safety archives. Prefers the owner-visible
+ * backup folder and falls back to the app data folder instead of refusing to
+ * start; a required safety backup is never skipped, only relocated.
+ */
+async function writableBackupSubdir(name) {
+  const cached = resolvedBackupSubdirs.get(name);
+  if (cached) return cached;
+  const candidates = [...new Set([path.join(backupDir, name), path.join(fallbackBackupDir, name)])];
+  const failures = [];
+  for (const candidate of candidates) {
+    try {
+      await probeWritableDir(candidate);
+      if (failures.length > 0) {
+        process.stderr.write(`[nabta-backup-location] ${failures.join("; ")}; using ${candidate}
+`);
+      }
+      resolvedBackupSubdirs.set(name, candidate);
+      return candidate;
+    } catch (error) {
+      failures.push(`${candidate} is not writable (${error?.code ?? error?.message ?? "error"})`);
+    }
+  }
+  throw new Error(`No writable folder for Nabta safety backups: ${failures.join("; ")}`);
+}
 const secretPath = path.join(serverData, "server-secrets.json");
 let startupShutdownRequested = false;
 const markStartupShutdown = () => { startupShutdownRequested = true; };
@@ -52,15 +92,29 @@ async function hasDataEntries(directory) {
   }
 }
 const hasExistingData = await hasDataEntries(dataDir);
-const recoveryArchive = process.env.NABTA_RECOVERY_ARCHIVE;
+let recoveryArchive = process.env.NABTA_RECOVERY_ARCHIVE || "";
 if (localMode && !hasExistingData && !recoveryArchive) {
   const legacyDataDir = path.join(programData, "Nabta", "data", "pglite");
-  if (process.env.NABTA_REQUIRE_EXISTING_DATA === "1" || await hasDataEntries(legacyDataDir)) {
+  if (await hasDataEntries(legacyDataDir)) {
+    // An older Windows-service installation kept the store in ProgramData.
+    // Import a verified COPY of it into this profile; the original folder is
+    // never modified, so it remains available if anything goes wrong.
+    recoveryArchive = legacyDataDir;
+    process.stderr.write(`[nabta-recovery] Importing legacy store from ${legacyDataDir}\n`);
+  } else if (process.env.NABTA_REQUIRE_EXISTING_DATA === "1") {
     throw new Error("Existing Nabta data is missing from the local profile. Recovery is required; no blank database was created.");
   }
 }
 
-if (localMode) await Promise.all([mkdir(serverData, { recursive: true }), mkdir(backupDir, { recursive: true })]);
+if (localMode) {
+  await mkdir(serverData, { recursive: true });
+  // A blocked backup folder must not stop the register from opening; safety
+  // archives fall back to the app data folder (see writableBackupSubdir).
+  await mkdir(backupDir, { recursive: true }).catch((error) => {
+    process.stderr.write(`[nabta-backup-location] ${backupDir} could not be created (${error?.code ?? error?.message}); safety backups will use ${fallbackBackupDir}
+`);
+  });
+}
 let secrets;
 if (localMode) {
   let saved = {};
@@ -125,7 +179,7 @@ const { PGlite } = await import("./pglite/dist/index.js");
 const { pgcrypto } = await import("./pglite/dist/contrib/pgcrypto.js");
 
 const legacyLocalTerminalId = "00000000-0000-4000-8000-000000000003";
-const localTerminalId = process.env.NABTA_LOCAL_TERMINAL_ID ?? legacyLocalTerminalId;
+let localTerminalId = process.env.NABTA_LOCAL_TERMINAL_ID || legacyLocalTerminalId;
 if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(localTerminalId)) {
   throw new Error("NABTA_LOCAL_TERMINAL_ID must be a UUID");
 }
@@ -143,10 +197,44 @@ async function assertConfiguredStore(db, { checkTerminal = false } = {}) {
   }
 }
 
+/**
+ * A store imported from another computer (the old main device, or a backup
+ * taken there) does not contain the terminal ID this new installation
+ * generated. Continue as the store's own register instead of refusing the
+ * import: keep the saved ID when present, else the published local ID, else
+ * the active terminal that issued the most sales. No terminal is created.
+ */
+async function adoptTerminalFromStore(db) {
+  const saved = await db.query("SELECT id FROM terminals WHERE id = $1 AND active", [localTerminalId]);
+  if (saved.rows[0]) return localTerminalId;
+  const chosen = await db.query(`
+    SELECT t.id FROM terminals t
+    WHERE t.active
+    ORDER BY (t.id = $1) DESC, (SELECT count(*) FROM sales s WHERE s.terminal_id = t.id) DESC, t.id
+    LIMIT 1`, [legacyLocalTerminalId]);
+  const id = chosen.rows[0]?.id;
+  if (!id) throw new Error("The imported store has no active cash register terminal.");
+  return String(id);
+}
+
+/** Locate a PGlite data directory inside a folder the owner selected. */
+async function findPGliteDirectory(folder) {
+  for (const candidate of [folder, path.join(folder, "pglite"), path.join(folder, "local-data", "pglite"), path.join(folder, "data", "pglite")]) {
+    const marker = await stat(path.join(candidate, "PG_VERSION")).catch(() => null);
+    if (marker?.isFile()) return candidate;
+  }
+  throw new Error("The selected folder does not contain Nabta data (PG_VERSION was not found).");
+}
+
 async function restoreLocalDataFromArchive(archivePath) {
   if (!localMode) throw new Error("Recovery archive is available only for the local desktop database.");
   const resolvedArchive = path.resolve(archivePath);
-  if (!resolvedArchive.toLowerCase().endsWith(".dump")) throw new Error("The selected recovery file is not a Nabta .dump backup.");
+  const sourceIsFolder = (await stat(resolvedArchive)).isDirectory();
+  if (!sourceIsFolder && !resolvedArchive.toLowerCase().endsWith(".dump")) throw new Error("The selected recovery file is not a Nabta .dump backup.");
+  const sourceFolder = sourceIsFolder ? await findPGliteDirectory(resolvedArchive) : null;
+  if (sourceFolder && path.resolve(sourceFolder).toLowerCase() === path.resolve(dataDir).toLowerCase()) {
+    throw new Error("The selected folder is already the live Nabta data folder.");
+  }
 
   // Restore into a sibling directory first.  The live data directory is not
   // renamed until PGlite has opened the archive and the essential tables have
@@ -154,15 +242,30 @@ async function restoreLocalDataFromArchive(archivePath) {
   // database if a user accidentally selects a wrong/corrupt file.
   const candidateDir = `${dataDir}.recovering-${randomUUID()}`;
   const preservedDir = `${dataDir}.pre-recovery-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID()}`;
-  const archive = await readFile(resolvedArchive);
   let candidate;
   try {
-    candidate = new PGlite(candidateDir, {
-      extensions: { pgcrypto },
-      loadDataDir: new Blob([archive]),
-    });
+    if (sourceFolder) {
+      // Work on an exact copy: the owner's original folder is never opened
+      // or modified, so it remains a fallback whatever happens next.
+      await cp(sourceFolder, candidateDir, { recursive: true, errorOnExist: true, force: false });
+      candidate = new PGlite(candidateDir, { extensions: { pgcrypto } });
+    } else {
+      const archive = await readFile(resolvedArchive);
+      candidate = new PGlite(candidateDir, {
+        extensions: { pgcrypto },
+        loadDataDir: new Blob([archive]),
+      });
+    }
     await candidate.waitReady;
-    await assertConfiguredStore(candidate, { checkTerminal: true });
+    await assertConfiguredStore(candidate);
+    const adopted = await adoptTerminalFromStore(candidate);
+    if (adopted !== localTerminalId) {
+      process.stderr.write(`[nabta-recovery] Continuing as imported terminal ${adopted}\n`);
+      localTerminalId = adopted;
+      process.env.NABTA_LOCAL_TERMINAL_ID = adopted;
+      // The desktop stores this ID so sign-in uses the imported register.
+      process.send?.({ type: "nabta:terminal-adopted", terminalId: adopted });
+    }
   } catch (error) {
     await candidate?.close().catch(() => undefined);
     candidate = null;
@@ -225,8 +328,7 @@ async function openLocalPGlite(stage) {
  */
 async function createVerifiedPreMigrationBackup(db, pendingMigrations) {
   if (pendingMigrations.length === 0) return null;
-  const guardDir = path.join(backupDir, "update-guard");
-  await mkdir(guardDir, { recursive: true });
+  const guardDir = await writableBackupSubdir("update-guard");
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const finalPath = path.join(guardDir, `nabta-before-schema-${stamp}.dump`);
   const partialPath = `${finalPath}.partial`;
@@ -267,21 +369,58 @@ async function createVerifiedPreMigrationBackup(db, pendingMigrations) {
  * store has started cleanly.  It is not a substitute for a UPS, but gives the
  * recovery screen a known-good local archive after an abrupt power loss.
  */
-async function createVerifiedStartupRecoveryCheckpoint(db) {
-  const checkpointDir = path.join(backupDir, "recovery-checkpoints");
-  await mkdir(checkpointDir, { recursive: true });
+let startupCheckpointDir = path.join(backupDir, "recovery-checkpoints");
+// Creating and verifying a full archive costs several PGlite start-ups and
+// grows with the store. Doing it on every launch made opening the POS slower
+// as data accumulated, so a recent verified checkpoint is reused instead.
+const STARTUP_CHECKPOINT_INTERVAL_MS = 12 * 60 * 60 * 1000;
+
+async function startupCheckpointDue() {
+  try {
+    startupCheckpointDir = await writableBackupSubdir("recovery-checkpoints");
+    const names = (await readdir(startupCheckpointDir)).filter((name) => /^nabta-startup-.*\.dump$/.test(name));
+    const stats = await Promise.all(names.map((name) => stat(path.join(startupCheckpointDir, name)).catch(() => null)));
+    const newest = Math.max(0, ...stats.filter(Boolean).map((entry) => entry.mtimeMs));
+    return Date.now() - newest >= STARTUP_CHECKPOINT_INTERVAL_MS;
+  } catch (error) {
+    if (error?.code === "ENOENT") return true;
+    throw error;
+  }
+}
+
+/** Phase 1 (on the startup path): dump the open database to a .partial file. */
+async function writeStartupRecoveryArchive(db) {
+  startupCheckpointDir = await writableBackupSubdir("recovery-checkpoints");
+  // A previous run may have closed during background verification.
+  const stale = (await readdir(startupCheckpointDir)).filter((name) => /^nabta-startup-.*\.dump\.partial$/.test(name));
+  await Promise.all(stale.map((name) => rm(path.join(startupCheckpointDir, name), { force: true }).catch(() => undefined)));
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const finalPath = path.join(checkpointDir, `nabta-startup-${stamp}.dump`);
+  const finalPath = path.join(startupCheckpointDir, `nabta-startup-${stamp}.dump`);
   const partialPath = `${finalPath}.partial`;
-  let verificationDir = null;
-  let verificationDb = null;
   try {
     const dump = await db.dumpDataDir();
     const archive = dump instanceof Uint8Array ? dump : new Uint8Array(await dump.arrayBuffer());
     if (archive.byteLength === 0) throw new Error("startup recovery archive is empty");
     await writeFile(partialPath, archive, { flag: "wx", mode: 0o600 });
+    return { finalPath, partialPath, sha256: createHash("sha256").update(archive).digest("hex") };
+  } catch (error) {
+    await rm(partialPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Phase 2 (after the HTTP service is ready): prove the archive opens in an
+ * isolated PGlite directory, then publish it. Only verified archives lose the
+ * .partial suffix, so the recovery screen never offers an unverified file.
+ */
+async function verifyStartupRecoveryArchive({ finalPath, partialPath, sha256 }) {
+  const checkpointDir = startupCheckpointDir;
+  let verificationDir = null;
+  let verificationDb = null;
+  try {
     const persistedArchive = await readFile(partialPath);
-    if (createHash("sha256").update(persistedArchive).digest("hex") !== createHash("sha256").update(archive).digest("hex")) throw new Error("startup archive checksum mismatch");
+    if (createHash("sha256").update(persistedArchive).digest("hex") !== sha256) throw new Error("startup archive checksum mismatch");
     verificationDir = await mkdtemp(path.join(os.tmpdir(), "nabta-startup-recovery-"));
     verificationDb = new PGlite(verificationDir, { extensions: { pgcrypto }, loadDataDir: new Blob([persistedArchive]) });
     await verificationDb.waitReady;
@@ -309,7 +448,11 @@ async function createVerifiedStartupRecoveryCheckpoint(db) {
   }
 }
 
+// One PGlite instance serves both migration and the local bootstrap; every
+// extra open of the WASM engine adds seconds to opening the register.
 const migrationDb = await openLocalPGlite("migration");
+const bootstrapDb = migrationDb;
+let pendingStartupCheckpoint = null;
 try {
   if (localMode && (hasExistingData || recoveryArchive)) {
     // Check before even creating a migration metadata table, to fail closed
@@ -340,9 +483,6 @@ try {
       throw new Error(`Schema migration ${version} was rolled back; the previous data remains intact.`, { cause: error });
     }
   }
-} finally {
-  await migrationDb.close();
-}
 
 // Local desktop mode: create a deterministic terminal and the requested first-run
 // account so the user never has to configure a server or complete a setup wizard.
@@ -352,8 +492,6 @@ const localWarehouseId = "00000000-0000-4000-8000-000000000002";
 const localAdminId = "00000000-0000-4000-8000-000000000004";
 const localAdminHash = "scrypt$65536$8$1$MduoiBabZ8Cg9IlK3LA0CVYsO6Nd4vfZ$gLFHl6S6-lL3qPrzrKgi_L-44TmR-l8aS9YkpAH2fqZvNpKBFiDtCK3ifiuTdZtAH4Xe3x0XCiGMeMqDUR-G0A";
 ensureParentActive();
-const bootstrapDb = await openLocalPGlite("local bootstrap");
-try {
   if (localMode && !hasExistingData && !recoveryArchive) await bootstrapDb.exec(`
     INSERT INTO branches(id, name) VALUES ('${localBranchId}', 'المتجر الرئيسي') ON CONFLICT (id) DO NOTHING;
     INSERT INTO warehouses(id, branch_id, name, is_default) VALUES ('${localWarehouseId}', '${localBranchId}', 'المخزن الرئيسي', true) ON CONFLICT (id) DO NOTHING;
@@ -367,11 +505,14 @@ try {
   // If this fails after an unclean power loss, the live folder is preserved and
   // the desktop recovery screen can restore a verified checkpoint or backup.
   if (localMode) await assertConfiguredStore(bootstrapDb, { checkTerminal: true });
-  if (localMode) await createVerifiedStartupRecoveryCheckpoint(bootstrapDb).catch((error) => {
-    process.stderr.write(`[nabta-recovery] Startup checkpoint skipped: ${error instanceof Error ? error.message : String(error)}\n`);
-  });
+  if (localMode && await startupCheckpointDue().catch(() => true)) {
+    pendingStartupCheckpoint = await writeStartupRecoveryArchive(bootstrapDb).catch((error) => {
+      process.stderr.write(`[nabta-recovery] Startup checkpoint skipped: ${error instanceof Error ? error.message : String(error)}\n`);
+      return null;
+    });
+  }
 } finally {
-  await bootstrapDb.close();
+  await migrationDb.close();
 }
 
 ensureParentActive();
@@ -384,3 +525,9 @@ process.off("SIGTERM", markStartupShutdown);
 // The desktop may have closed while importing the HTTP service. Forward the
 // recorded request to its now-registered graceful shutdown handler.
 if (startupShutdownRequested) process.emit("SIGTERM");
+else if (pendingStartupCheckpoint) {
+  // The register is already serving; verify the recovery point in the background.
+  void verifyStartupRecoveryArchive(pendingStartupCheckpoint).catch((error) => {
+    process.stderr.write(`[nabta-recovery] Startup checkpoint skipped: ${error instanceof Error ? error.message : String(error)}\n`);
+  });
+}

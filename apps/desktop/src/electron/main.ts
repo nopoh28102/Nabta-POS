@@ -318,6 +318,15 @@ async function startLocalEmbeddedServer(): Promise<void> {
     });
     localHostProcess = child;
     hostProcessStarted = true;
+    child.on("message", (message: unknown) => {
+      // A store imported from another computer continues as that store's
+      // own register; remember its terminal so sign-in keeps working.
+      const adopted = message as { type?: unknown; terminalId?: unknown } | null;
+      if (adopted?.type === "nabta:terminal-adopted" && typeof adopted.terminalId === "string" && desktopConfig) {
+        desktopConfig = { ...desktopConfig, terminalId: adopted.terminalId };
+        void saveDesktopConfig(desktopConfig).catch((error) => void recordStartupDiagnostic("terminal-adopt-save", error));
+      }
+    });
     child.stderr?.on("data", (chunk: Buffer) => {
       recentServerError = `${recentServerError}${chunk.toString("utf8")}`.slice(-1_200);
     });
@@ -372,7 +381,9 @@ async function startLocalEmbeddedServer(): Promise<void> {
         };
       }
       await new Promise<void>((done) => setTimeout(done, pollDelay));
-      pollDelay = Math.min(2000, pollDelay * 2);
+      // Loopback health checks are cheap; a long back-off only delayed the
+      // register by up to two seconds after the host was already ready.
+      pollDelay = Math.min(400, pollDelay * 2);
     }
     await stopLocalHost();
     throw { code: "LOCAL_DATA_START_FAILED", messageAr: "تعذر تجهيز بيانات نبتة المحلية. أغلق البرنامج ثم افتحه مرة أخرى." };
@@ -989,21 +1000,28 @@ async function chooseBackupImport(): Promise<{ cancelled: boolean; path?: string
 }
 
 async function newestRecoveryCheckpoint(): Promise<string | null> {
-  const checkpointDir = resolve(app.getPath("documents"), "Nabta Backups", "recovery-checkpoints");
-  try {
-    const candidates = await Promise.all((await readdir(checkpointDir))
-      .filter((name) => /^nabta-startup-.*\.dump$/u.test(name))
-      .map(async (name) => {
-        const archive = resolve(checkpointDir, name);
-        const details = await stat(archive);
-        return details.isFile() ? { archive, modifiedAt: details.mtimeMs } : null;
-      }));
-    return candidates
-      .filter((candidate): candidate is { archive: string; modifiedAt: number } => candidate !== null)
-      .sort((a, b) => b.modifiedAt - a.modifiedAt)[0]?.archive ?? null;
-  } catch {
-    return null;
-  }
+  // The local host falls back to the app data folder when Windows blocks
+  // writes to Documents (Controlled folder access), so look in both places.
+  const checkpointDirs = [
+    resolve(app.getPath("documents"), "Nabta Backups", "recovery-checkpoints"),
+    resolve(app.getPath("userData"), "local-data", "backups", "recovery-checkpoints"),
+  ];
+  const candidates = (await Promise.all(checkpointDirs.map(async (checkpointDir) => {
+    try {
+      return await Promise.all((await readdir(checkpointDir))
+        .filter((name) => /^nabta-startup-.*\.dump$/u.test(name))
+        .map(async (name) => {
+          const archive = resolve(checkpointDir, name);
+          const details = await stat(archive).catch(() => null);
+          return details?.isFile() ? { archive, modifiedAt: details.mtimeMs } : null;
+        }));
+    } catch {
+      return [];
+    }
+  }))).flat();
+  return candidates
+    .filter((candidate): candidate is { archive: string; modifiedAt: number } => candidate !== null)
+    .sort((a, b) => b.modifiedAt - a.modifiedAt)[0]?.archive ?? null;
 }
 
 async function restoreLocalDataFromBackup(): Promise<{ cancelled: boolean; restored?: boolean }> {
@@ -1025,11 +1043,25 @@ async function restoreLocalDataFromBackup(): Promise<{ cancelled: boolean; resto
     if (choice.response === 0) archive = checkpoint;
   }
   if (!archive) {
-    const options: OpenDialogOptions = {
-      title: "اختيار نسخة نبتة الاحتياطية للاستعادة",
-      filters: [{ name: "نسخة نبتة الاحتياطية", extensions: ["dump"] }],
-      properties: ["openFile"],
+    const kind: MessageBoxOptions = {
+      type: "question",
+      title: "استيراد بيانات نبتة",
+      message: "من أين تريد استيراد بيانات المتجر؟",
+      detail: [
+        "• ملف نسخة احتياطية ‎.dump‎ من الإعدادات أو من مجلد Nabta Backups.",
+        "• أو مجلد بيانات منسوخ من الجهاز القديم: %APPDATA%\\@nabta\\desktop\\local-data (أو مجلد pglite داخله)، أو C:\\ProgramData\\Nabta\\data.",
+        "يتم نسخ البيانات والتحقق منها أولاً؛ الملف أو المجلد الأصلي لا يتغير.",
+      ].join("\n"),
+      buttons: ["ملف نسخة احتياطية (.dump)", "مجلد بيانات من الجهاز القديم", "إلغاء"],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true,
     };
+    const kindChoice = mainWindow ? await dialog.showMessageBox(mainWindow, kind) : await dialog.showMessageBox(kind);
+    if (kindChoice.response === 2) return { cancelled: true };
+    const options: OpenDialogOptions = kindChoice.response === 1
+      ? { title: "اختيار مجلد بيانات نبتة (local-data أو pglite)", properties: ["openDirectory"] }
+      : { title: "اختيار نسخة نبتة الاحتياطية للاستعادة", filters: [{ name: "نسخة نبتة الاحتياطية", extensions: ["dump"] }], properties: ["openFile"] };
     const selected = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
     if (selected.canceled || !selected.filePaths[0]) return { cancelled: true };
     archive = selected.filePaths[0];
@@ -1037,8 +1069,9 @@ async function restoreLocalDataFromBackup(): Promise<{ cancelled: boolean; resto
   const confirmation: MessageBoxOptions = {
     type: "warning",
     title: "استعادة بيانات نبتة",
-    message: "سيتم استعادة هذه النسخة الاحتياطية وتشغيل البرنامج.",
-    detail: "سيتم الاحتفاظ بمجلد البيانات الحالي باسم منفصل ولن يتم حذفه. اختر استعادة فقط إذا كانت هذه النسخة هي الأحدث السليمة.",
+    message: "سيتم استيراد هذه البيانات (الأصناف والفواتير والمخزون والورديات والمستخدمين) وتشغيل البرنامج بها.",
+    detail: `المصدر: ${archive}
+سيتم الاحتفاظ بمجلد البيانات الحالي باسم منفصل ولن يتم حذفه. اختر الاستيراد فقط إذا كانت هذه هي أحدث بيانات المتجر.`,
     buttons: ["استعادة وتشغيل", "إلغاء"],
     defaultId: 1,
     cancelId: 1,
@@ -1175,10 +1208,15 @@ async function createWindow(): Promise<void> {
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (!url.startsWith("nabta://") && !url.startsWith("http://127.0.0.1:5173")) event.preventDefault();
   });
-  await mainWindow.loadURL(process.env.NABTA_DEV_URL ?? "nabta://app/index.html");
-  mainWindow.once("ready-to-show", () => {
-    mainWindow?.show();
-  });
+  // Register before loading: "ready-to-show" can fire before loadURL resolves,
+  // which previously left the window hidden until something else showed it.
+  const window = mainWindow;
+  const showOnce = () => { if (!window.isDestroyed() && !window.isVisible()) window.show(); };
+  window.once("ready-to-show", showOnce);
+  // Never leave the cashier looking at nothing on a slow first paint.
+  setTimeout(showOnce, 3_000).unref?.();
+  await window.loadURL(process.env.NABTA_DEV_URL ?? "nabta://app/index.html");
+  showOnce();
 }
 
 function escapeReportHtml(value: string): string {
