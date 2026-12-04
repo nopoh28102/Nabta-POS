@@ -9747,6 +9747,22 @@ function ManagementPanel({
       setBusy(false);
     }
   }
+  async function importStoreData(): Promise<void> {
+    setBusy(true);
+    try {
+      const result = await invoke<{ cancelled: boolean; restored?: boolean }>({ operation: "host.recovery.restore" });
+      if (result.cancelled) {
+        setMessage("أُلغي استيراد بيانات المتجر.");
+        return;
+      }
+      setMessage("تم استيراد بيانات المتجر. سيُعاد فتح البرنامج لتسجيل الدخول بالبيانات المستوردة…");
+      window.setTimeout(() => window.location.reload(), 1200);
+    } catch (cause) {
+      setMessage(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
   async function verifyBackup(backupId: string): Promise<void> {
     setBusy(true);
     try {
@@ -10041,7 +10057,10 @@ function ManagementPanel({
                 إنشاء نسخة واختيار مكان الحفظ
               </button>
               <button type="button" onClick={() => void importBackupFromFile()} disabled={busy}>
-                استيراد نسخة من ملف
+                إضافة نسخة من ملف إلى القائمة (فحص فقط)
+              </button>
+              <button className="primary" type="button" onClick={() => void importStoreData()} disabled={busy}>
+                استيراد بيانات المتجر من الجهاز القديم (أصناف وفواتير ومخزون)
               </button>
               <button type="button" onClick={() => void runBackup()} disabled={busy}>
                 إنشاء في المسار الافتراضي
@@ -11414,7 +11433,7 @@ export function App(): ReactNode {
             onClick={() => void restoreBackupAndStart()}
             disabled={recoveryBusy}
           >
-            {recoveryBusy ? "جارٍ الاستعادة…" : "استعادة نسخة احتياطية وتشغيل"}
+            {recoveryBusy ? "جارٍ الاستعادة…" : "استيراد بيانات المتجر (نسخة أو مجلد من الجهاز القديم) وتشغيل"}
           </button>
           <p className="muted">استعد نسخة موثوقة من هذا المتجر فقط. يتم فحصها أولًا، والاحتفاظ بالبيانات الحالية في مجلد منفصل. إذا كان هذا الكاشير متصلًا سابقًا بجهاز رئيسي، استخرج النسخة من الجهاز الرئيسي؛ لا تبدأ بقاعدة بيانات فارغة.</p>
         </div>

@@ -29,7 +29,7 @@ function makeFixture() {
   const unpacked = join(base, "win-unpacked");
   const resources = join(unpacked, "resources");
   const make = (path) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, "fixture"); };
-  for (const runtime of [join(resources, "server-runtime"), join(resources, "app.asar.unpacked", "server-runtime")]) {
+  for (const runtime of [join(resources, "server-runtime")]) {
     make(join(runtime, "runner.mjs"));
     make(join(runtime, "server-bundle.mjs"));
     make(join(runtime, "pglite", "dist", "index.js"));
@@ -62,6 +62,10 @@ test("package guard accepts complete local-only resources and rejects missing ba
     rmSync(migration);
     assert.throws(run, /migrations/);
     writeFileSync(migration, "fixture");
+    const duplicate = join(f.resources, "app.asar.unpacked", "server-runtime");
+    mkdirSync(duplicate, { recursive: true });
+    assert.throws(run, /Duplicate server runtime/);
+    rmSync(duplicate, { recursive: true });
     rmSync(join(f.base, `Nabta-POS-${desktop.version}-x64.exe`));
     writeFileSync(join(f.base, "Nabta-POS-0.2.36-x64.exe"), "stale");
     assert.throws(run, /<installer>\.exe/);

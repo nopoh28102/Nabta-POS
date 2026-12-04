@@ -92,6 +92,19 @@ function Save-Snapshot([string]$Root, [string]$BackupParent, [string[]]$Names) {
   Assert-NabtaStopped
   Rename-Item -LiteralPath $partial -NewName $stamp
   Write-Output "Verified Nabta backup: $complete"
+
+  # Every update adds a full copy of the store. Keep the newest verified
+  # snapshots so repeated updates cannot silently fill the disk. Only folders
+  # named exactly like this script's own snapshots are considered.
+  $keep = 10
+  $snapshots = @(Get-ChildItem -LiteralPath $BackupParent -Directory -Force |
+    Where-Object { $_.Name -match '^\d{8}-\d{6}-[0-9a-f]{32}$' } |
+    Sort-Object Name -Descending)
+  foreach ($old in ($snapshots | Select-Object -Skip $keep)) {
+    if (($old.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+      Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
 }
 
 try {

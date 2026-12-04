@@ -57,13 +57,11 @@
       "dist/**/*",
       "dist-electron/**/*",
       "build/icon.png",
-      "server-runtime/**/*",
       "package.json"
     ],
     "asar": true,
     "asarUnpack": [
-      "node_modules/@serialport/**",
-      "server-runtime/**"
+      "node_modules/@serialport/**"
     ],
     "compression": "maximum",
     "win": {

@@ -119,13 +119,23 @@ test("fresh local startup, migration backup, credential preservation and explici
   assert.equal(recovered.code, 0, recovered.stderr);
   await verifyStore(resolve(recoveredRoot, "pglite"));
 
-  // The wrong till cannot replace live data with an unrelated backup.
-  const wrong = await runRuntime(runner, {
+  // A different till (a new computer) imports the store and continues as the
+  // store's own register; its previous live folder is kept, never deleted.
+  const other = await runRuntime(runner, {
     ...env,
     NABTA_REQUIRE_EXISTING_DATA: "1",
     NABTA_RECOVERY_ARCHIVE: archive,
     NABTA_LOCAL_TERMINAL_ID: "20000000-0000-4000-8000-000000000001",
   });
+  assert.equal(other.code, 0, other.stderr);
+  assert.match(other.stderr, new RegExp(`Continuing as imported terminal ${terminalId}`));
+  assert.match(other.stderr, /previous data kept at/);
+  await verifyStore(dataDir);
+
+  // A corrupt file is still refused and leaves the live store untouched.
+  const corrupt = resolve(root, "corrupt.dump");
+  await writeFile(corrupt, "not a database");
+  const wrong = await runRuntime(runner, { ...env, NABTA_REQUIRE_EXISTING_DATA: "1", NABTA_RECOVERY_ARCHIVE: corrupt });
   assert.notEqual(wrong.code, 0);
   assert.match(wrong.stderr, /selected Nabta backup could not be opened safely/);
   await verifyStore(dataDir);

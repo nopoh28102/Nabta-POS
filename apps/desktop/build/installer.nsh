@@ -60,7 +60,12 @@
 
 ; The new installer is self-contained: no provisioning, tunnel, or cloud key.
 !macro customUnInstall
-  !insertmacro NabtaCreatePreInstallBackup
+  ; During an update the new installer's customInit has just created and
+  ; verified the same snapshot. Copying and hashing the whole store a second
+  ; time only doubled the update time; a real uninstall still backs up.
+  ${ifNot} ${isUpdated}
+    !insertmacro NabtaCreatePreInstallBackup
+  ${endIf}
   nsExec::ExecToLog '"$SYSDIR\sc.exe" stop NabtaPOSServer'
   nsExec::ExecToLog '"$SYSDIR\sc.exe" delete NabtaPOSServer'
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "Unregister-ScheduledTask -TaskName ''NabtaPOSServer'' -Confirm:$$false -ErrorAction SilentlyContinue"'

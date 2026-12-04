@@ -41,10 +41,12 @@ test("an old ProgramData install is not hidden by a new empty profile", async (t
   const sentinel = resolve(legacy, "PG_VERSION");
   await writeFile(sentinel, "17");
   const result = run();
+  // The legacy store is imported as a verified copy. This one is not a real
+  // database, so the import fails closed: no blank store, original untouched.
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /Recovery is required; no blank database was created/);
+  assert.match(result.stderr, /Importing legacy store/);
   assert.equal(await readFile(sentinel, "utf8"), "17");
-  assert.equal(existsSync(env.NABTA_LOCAL_DATA_DIR), false);
+  assert.equal(existsSync(resolve(env.NABTA_LOCAL_DATA_DIR, "pglite")), false);
 });
 
 test("malformed saved secret file is never replaced by generated credentials", async (t) => {

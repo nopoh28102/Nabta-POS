@@ -9,7 +9,6 @@ const outputDirectory = process.argv[2] ?? desktopPackage.build.directories.outp
 const outputRoot = path.resolve(root, "apps", "desktop", outputDirectory);
 const unpackedRoot = path.join(outputRoot, "win-unpacked");
 const runtimeRoot = path.join(unpackedRoot, "resources", "server-runtime");
-const fallbackRuntimeRoot = path.join(unpackedRoot, "resources", "app.asar.unpacked", "server-runtime");
 
 const expectedMigrations = (await readdir(path.join(root, "migrations"))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
 
@@ -39,7 +38,10 @@ const installers = (await readdir(outputRoot))
   .filter((name) => name === `Nabta-POS-${desktopPackage.version}-x64.exe`);
 
 const primary = await validateRuntime(runtimeRoot, "resources/server-runtime");
-const fallback = await validateRuntime(fallbackRuntimeRoot, "resources/app.asar.unpacked/server-runtime");
+// The runtime ships once, as an extra resource. A second copy inside
+// app.asar.unpacked was never used and doubled the files the installer writes.
+const duplicateRuntime = path.join(unpackedRoot, "resources", "app.asar.unpacked", "server-runtime");
+if (existsSync(duplicateRuntime)) throw new Error("Duplicate server runtime found in app.asar.unpacked; it must ship only in resources/server-runtime.");
 const unexpectedCloudResources = ["cloudflared", "primary-bootstrap"].filter(
   (directory) => existsSync(path.join(unpackedRoot, "resources", directory)),
 );
@@ -49,7 +51,6 @@ if (unexpectedCloudResources.length) {
 const missing = [
   ...(existsSync(path.join(unpackedRoot, "resources", "installer-tools", "create-preinstall-backup.ps1")) ? [] : ["resources/installer-tools/create-preinstall-backup.ps1"]),
   ...primary.missing,
-  ...fallback.missing,
   ...(applicationExecutable ? [] : ["win-unpacked/<application>.exe"]),
   ...(installers.length ? [] : ["<installer>.exe"]),
 ];
@@ -63,4 +64,4 @@ if (installerStats.some((installer) => installer.size < 50 * 1024 * 1024)) {
   throw new Error(`رفض إنشاء مثبت صغير بصورة غير طبيعية: ${installerStats.map((installer) => `${installer.name} (${installer.size})`).join(", ")}`);
 }
 
-console.log(`تم التحقق من حزمة Windows: الخادم المحلي موجود في المسارين، والترحيلات: ${primary.migrationCount}/${fallback.migrationCount}، والمثبت: ${installerStats.map((installer) => installer.name).join(", ")}`);
+console.log(`تم التحقق من حزمة Windows: الخادم المحلي موجود، والترحيلات: ${primary.migrationCount}، والمثبت: ${installerStats.map((installer) => installer.name).join(", ")}`);
