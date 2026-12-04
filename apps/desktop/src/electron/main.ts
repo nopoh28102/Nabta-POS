@@ -350,7 +350,8 @@ async function startLocalEmbeddedServer(): Promise<void> {
         }, 1_500).unref();
       }
     });
-    const deadline = Date.now() + 120_000;
+    const deadline = Date.now() + 600_000;
+    let pollDelay = 250;
     while (Date.now() < deadline) {
       if (await healthy()) {
         if (recoveryArchive && pendingLocalRecoveryArchive === recoveryArchive) pendingLocalRecoveryArchive = null;
@@ -370,7 +371,8 @@ async function startLocalEmbeddedServer(): Promise<void> {
           messageAr: "تعذر تشغيل بيانات نبتة المحلية. افتح شاشة المحاولة مرة أخرى، وسجّل التشخيص محفوظ تلقائيًا دون لمس بياناتك.",
         };
       }
-      await new Promise<void>((done) => setTimeout(done, 250));
+      await new Promise<void>((done) => setTimeout(done, pollDelay));
+      pollDelay = Math.min(2000, pollDelay * 2);
     }
     await stopLocalHost();
     throw { code: "LOCAL_DATA_START_FAILED", messageAr: "تعذر تجهيز بيانات نبتة المحلية. أغلق البرنامج ثم افتحه مرة أخرى." };

@@ -164,9 +164,13 @@ export function toSafeNumber(value: bigint, field: string): number {
   return Number(value);
 }
 
+const tokenVariantCache = new Map<string, string[]>();
+
 export function extractTokenVariants(token: string): string[] {
   const clean = token.trim();
   if (!clean) return [];
+  const cached = tokenVariantCache.get(clean);
+  if (cached) return [...cached];
   const variants = [clean];
   // Small retail vocabulary groups cover the common forms a cashier uses at
   // the counter. They are deliberately explicit instead of a broad stemmer,
@@ -179,7 +183,7 @@ export function extractTokenVariants(token: string): string[] {
     "بيضاء": ["ابيض", "بيضا", "بيضه", "بيض"],
     "بيضه": ["ابيض", "بيضا", "بيضاء", "بيض"],
   };
-  variants.push(...(retailSynonyms[clean] ?? []));
+  variants.push(...(Object.hasOwn(retailSynonyms, clean) ? retailSynonyms[clean]! : []));
   if (clean.startsWith("ال") && clean.length > 3) {
     variants.push(clean.slice(2));
   } else if ((clean.startsWith("بال") || clean.startsWith("وال") || clean.startsWith("كال") || clean.startsWith("فال")) && clean.length > 4) {
@@ -188,7 +192,12 @@ export function extractTokenVariants(token: string): string[] {
   } else if ((clean.startsWith("و") || clean.startsWith("ب") || clean.startsWith("ف") || clean.startsWith("ك")) && clean.length > 3) {
     variants.push(clean.slice(1));
   }
-  return [...new Set(variants)];
+  const result = [...new Set(variants)];
+  if (clean.length <= 64) {
+    if (tokenVariantCache.size >= 512) tokenVariantCache.delete(tokenVariantCache.keys().next().value!);
+    tokenVariantCache.set(clean, result);
+  }
+  return [...result];
 }
 
 export function matchesArabicGuessing(text: string, query: string): boolean {

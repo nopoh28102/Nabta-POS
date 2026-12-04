@@ -10,7 +10,7 @@ import { pgcrypto } from "../apps/server/node_modules/@electric-sql/pglite/dist/
 
 const repo = fileURLToPath(new URL("..", import.meta.url));
 const terminalId = "10000000-0000-4000-8000-000000000001";
-const migration40 = "040_manual_sale_lines.sql";
+const migration40 = "041_local_checkout_indexes.sql";
 
 async function runRuntime(runner, env) {
   return new Promise((resolveRun, reject) => {
@@ -102,7 +102,7 @@ test("fresh local startup, migration backup, credential preservation and explici
     assert.equal(Number((await db.query("SELECT invoice_counter FROM branches")).rows[0].invoice_counter), 739);
     assert.equal(Number((await db.query("SELECT price_minor FROM products WHERE search_name='test-product'")).rows[0].price_minor), 12550);
     assert.equal((await db.query("SELECT id FROM terminals")).rows[0].id, terminalId);
-    assert.equal((await db.query("SELECT version FROM schema_migrations WHERE version='040_manual_sale_lines'")).rows.length, 1);
+    assert.equal((await db.query("SELECT version FROM schema_migrations WHERE version='041_local_checkout_indexes'")).rows.length, 1);
   });
   await verifyStore(dataDir);
 

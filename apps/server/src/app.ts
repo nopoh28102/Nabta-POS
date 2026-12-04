@@ -59,9 +59,8 @@ export function buildApp(config: AppConfig, db: Database, options: { logger?: bo
   });
   installAuth(app, db);
   app.get("/v1/health", async () => {
-    const database = await db.query<{ now: Date }>("SELECT now()");
-    const setup = await db.query<{ setup_completed: boolean }>("SELECT setup_completed FROM system_state WHERE singleton");
-    return { status: "ok", databaseTime: database.rows[0]!.now.toISOString(), setupCompleted: setup.rows[0]?.setup_completed ?? false, version: "0.1.0", ...(config.NABTA_LOCAL_MODE === "1" && process.env.NABTA_LOCAL_HOST_INSTANCE_ID ? { localHostInstanceId: process.env.NABTA_LOCAL_HOST_INSTANCE_ID } : {}) };
+    const database = await db.query<{ now: Date; setup_completed: boolean }>("SELECT now(), EXISTS (SELECT 1 FROM system_state WHERE singleton AND setup_completed) AS setup_completed");
+    return { status: "ok", databaseTime: database.rows[0]!.now.toISOString(), setupCompleted: database.rows[0]?.setup_completed ?? false, version: "0.1.0", ...(config.NABTA_LOCAL_MODE === "1" && process.env.NABTA_LOCAL_HOST_INSTANCE_ID ? { localHostInstanceId: process.env.NABTA_LOCAL_HOST_INSTANCE_ID } : {}) };
   });
   registerSetupRoutes(app, db, config);
   registerTerminalEnrollmentRoutes(app, db, config);

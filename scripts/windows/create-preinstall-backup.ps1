@@ -112,7 +112,7 @@ try {
     # The host Chromium profile is transient, and backup archives already live
     # outside the active database. Snapshot the database, recovery candidates,
     # and runtime secrets plus configuration files; leave existing archives intact.
-    $names = @("connection.json", "hardware-settings.json", "hardware-settings.previous.json")
+    $names = @("connection.json", "hardware-settings.json", "hardware-settings.previous.json", "Local Storage", "IndexedDB", "blob_storage")
     $localData = Join-Path $desktop "local-data"
     if (Test-Path -LiteralPath $localData -PathType Container) {
       $names += @(Get-ChildItem -LiteralPath $localData -Force -Directory | Where-Object {
