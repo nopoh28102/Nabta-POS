@@ -13,7 +13,7 @@ import { barcodeSchema, hardwareSettingsSchema, ipcRequestSchema, type Comprehen
 import { createComprehensiveReportWorkbook, createExpiryWorkbook, createInventoryPeriodicWorkbook, createInventoryWorkbook, createProductsWorkbook, createProductSyncWorkbook, createShiftsWorkbook, productSyncWorkbookToCsv, type ExpiryWorkbookData } from "./workbooks.js";
 import { createLabelLayout, createLabelRasterHtml, createTsplGapCalibrationJob, createTsplNativeBarcodeJob, createTsplRasterJob, encodeXp233bTsplBitmap, type LabelPrinterProfile } from "./printing/label-engine.js";
 import { deliveryOrderHtml, formatQtyForReceipt, purchaseReceiptThermalHtml, receiptHtml } from "./printing/receipt-engine.js";
-import { WindowsRawSpooler } from "./printing/raw-spooler.js";
+import { PersistentWindowsRawSpooler } from "./printing/raw-spooler.js";
 
 import { LOCAL_SERVER_PORT, LOCAL_SERVER_URL, resolveLocalConnection, type DesktopConfig } from "./local-connection.js";
 
@@ -30,7 +30,16 @@ let hardwareSettings: HardwareSettings = DEFAULT_HARDWARE_SETTINGS;
 let serialScanner: SerialPort | null = null;
 let serialBuffer = "";
 let syncedLabelMediaKey: string | null = null;
-const labelRawSpooler = new WindowsRawSpooler();
+// Long-lived RAW helpers: compiling the spooler type per command cost
+// 0.8-3.9 s; a warm helper sends a drawer pulse or TSPL label in ~2 ms.
+const labelRawSpooler = new PersistentWindowsRawSpooler();
+const drawerRawSpooler = new PersistentWindowsRawSpooler();
+
+/** Start helpers in the background so the first sale is already fast. */
+function warmHardwareHelpers(): void {
+  if (hardwareSettings.receiptPrinterName) drawerRawSpooler.warmUp();
+  if (hardwareSettings.barcodePrinterName && hardwareSettings.labelPrintTransport === "TSPL") labelRawSpooler.warmUp();
+}
 const runEmbeddedServer = process.argv.includes("--run-server");
 let hostProcessStarted = false;
 let hostStartPromise: Promise<void> | null = null;
@@ -191,6 +200,7 @@ async function saveHardwareSettings(value: HardwareSettings): Promise<void> {
   }
   await writeFile(hardwareSettingsPath(), JSON.stringify(value, null, 2), { encoding: "utf8", mode: 0o600 });
   hardwareSettings = value;
+  warmHardwareHelpers();
 }
 
 async function restorePreviousHardwareSettings(): Promise<HardwareSettings> {
@@ -1195,8 +1205,10 @@ async function createWindow(): Promise<void> {
       allowRunningInsecureContent: false,
     },
   });
+  // The hidden receipt window must not keep the app alive after the main window closes.
+  mainWindow.on("closed", () => discardReceiptPrintWindow());
   // Windows print discovery can block while the spooler wakes up. Never delay app startup for it.
-  void detectAndSavePrinterRoles().catch((error) => console.error("[nabta-printers] automatic role detection failed", error));
+  void detectAndSavePrinterRoles().catch((error) => console.error("[nabta-printers] automatic role detection failed", error)).finally(warmHardwareHelpers);
   void configureSerialScanner(hardwareSettings).catch((error) => console.error("[nabta-scanner] unable to open configured serial scanner", error));
   // Show the application immediately. The React bootstrap owns retries and
   // can present an actionable Arabic message if the local host is not ready.
@@ -1364,9 +1376,19 @@ async function listInstalledPrinters(): Promise<Array<{ name: string; displayNam
  * reinstall or when the terminal is moved to another computer, so fail before
  * rendering a label instead of giving the spooler an unusable device name.
  */
-async function requireInstalledLabelPrinter(printerName: string): Promise<void> {
+// Asking Windows for every installed printer before each receipt can take
+// hundreds of ms while the spooler is busy. A confirmed printer is trusted
+// for a minute; an unknown name always triggers a fresh lookup.
+let installedPrinterCache: { checkedAt: number; names: Set<string> } | null = null;
+async function isPrinterInstalled(printerName: string): Promise<boolean> {
+  if (installedPrinterCache && Date.now() - installedPrinterCache.checkedAt < 60_000 && installedPrinterCache.names.has(printerName)) return true;
   const printers = await listInstalledPrinters();
-  if (printers.some((printer) => printer.name === printerName)) return;
+  installedPrinterCache = { checkedAt: Date.now(), names: new Set(printers.map((printer) => printer.name)) };
+  return installedPrinterCache.names.has(printerName);
+}
+
+async function requireInstalledLabelPrinter(printerName: string): Promise<void> {
+  if (await isPrinterInstalled(printerName)) return;
   throw {
     code: "LABEL_PRINTER_UNAVAILABLE",
     messageAr: `طابعة الملصقات المختارة (${printerName}) غير موجودة في Windows على هذا الجهاز. افتح الإعدادات، حدّث قائمة الطابعات، ثم اخترها من القائمة واحفظ.`,
@@ -1376,8 +1398,7 @@ async function requireInstalledLabelPrinter(printerName: string): Promise<void> 
 /** Fail with an actionable message before silently submitting a receipt to a
  * queue that was removed or renamed in Windows. */
 async function requireInstalledReceiptPrinter(printerName: string): Promise<void> {
-  const printers = await listInstalledPrinters();
-  if (printers.some((printer) => printer.name === printerName)) return;
+  if (await isPrinterInstalled(printerName)) return;
   throw {
     code: "RECEIPT_PRINTER_UNAVAILABLE",
     messageAr: `طابعة الإيصالات المختارة (${printerName}) غير موجودة في Windows على هذا الجهاز. افتح الإعدادات، حدّث قائمة الطابعات، ثم اختر طابعة الإيصالات واحفظ.`,
@@ -1509,23 +1530,10 @@ async function syncLabelPrinterMedia(settings: HardwareSettings): Promise<void> 
 /** Sends the standard ESC/POS drawer pulse as a RAW spool job to the receipt queue. */
 async function sendCashDrawerPulse(printerName: string, pin: "2" | "5"): Promise<void> {
   if (process.platform !== "win32") throw { code: "CASH_DRAWER_UNSUPPORTED", messageAr: "فتح الدرج مدعوم على Windows فقط." };
-  const csharp = `using System; using System.Runtime.InteropServices;
-public static class NabtaRawPrinter {
-  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public class DOC_INFO_1 { public string pDocName; public string pOutputFile; public string pDataType; }
-  [DllImport("winspool.drv", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool OpenPrinter(string pPrinterName, out IntPtr hPrinter, IntPtr pDefault);
-  [DllImport("winspool.drv", SetLastError=true)] static extern bool ClosePrinter(IntPtr hPrinter);
-  [DllImport("winspool.drv", SetLastError=true, CharSet=CharSet.Unicode)] static extern int StartDocPrinter(IntPtr hPrinter, int level, [In] DOC_INFO_1 di);
-  [DllImport("winspool.drv", SetLastError=true)] static extern bool EndDocPrinter(IntPtr hPrinter);
-  [DllImport("winspool.drv", SetLastError=true)] static extern bool StartPagePrinter(IntPtr hPrinter);
-  [DllImport("winspool.drv", SetLastError=true)] static extern bool EndPagePrinter(IntPtr hPrinter);
-  [DllImport("winspool.drv", SetLastError=true)] static extern bool WritePrinter(IntPtr hPrinter, byte[] bytes, int count, out int written);
-  static void Check(bool ok) { if (!ok) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); }
-  public static void Send(string printer, byte pin) { IntPtr handle; Check(OpenPrinter(printer, out handle, IntPtr.Zero)); try { var doc = new DOC_INFO_1 { pDocName="Nabta cash drawer", pDataType="RAW" }; if (StartDocPrinter(handle, 1, doc) == 0) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()); try { Check(StartPagePrinter(handle)); try { byte[] bytes = new byte[] { 0x1B, 0x70, pin, 25, 250 }; int written; Check(WritePrinter(handle, bytes, bytes.Length, out written)); if (written != bytes.Length) throw new InvalidOperationException("Incomplete drawer command"); } finally { EndPagePrinter(handle); } } finally { EndDocPrinter(handle); } } finally { ClosePrinter(handle); } }
-}`;
-  const source = Buffer.from(csharp, "utf8").toString("base64");
-  const script = "$source=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + source + "')); Add-Type -TypeDefinition $source -ErrorAction Stop; [NabtaRawPrinter]::Send($env:NABTA_DRAWER_PRINTER,[byte]$env:NABTA_DRAWER_PIN)";
+  // ESC p m t1 t2: m=0 for connector pin 2, m=1 for pin 5; 25/250 pulse timing.
+  const pulse = Buffer.from([0x1B, 0x70, pin === "2" ? 0 : 1, 25, 250]);
   try {
-    await runPowerShell(script, { ...process.env, NABTA_DRAWER_PRINTER: printerName, NABTA_DRAWER_PIN: pin === "2" ? "0" : "1" });
+    await drawerRawSpooler.submit(printerName, "Nabta cash drawer", pulse);
   } catch (cause) {
     console.error("[nabta-drawer] unable to pulse cash drawer", cause);
     throw { code: "CASH_DRAWER_OPEN_FAILED", messageAr: "تعذر إرسال أمر فتح الدرج. تأكد من توصيل RJ11 بطابعة الإيصالات ومن اختيار النبضة الصحيحة (2 أو 5)." };
@@ -1905,12 +1913,27 @@ async function printProductLabelTest(): Promise<{ printed: true; printerName: st
   return printProductLabel({ nameAr: "صنف اختبار", barcode: "6221234567891", priceMinor: 1250, copies: 1, hidePrice: false });
 }
 
+// One hidden window is reused for receipt-printer documents instead of
+// creating a new Chromium window per sale. Jobs on the receipt printer are
+// serialized by enqueuePrintJob, so the window is never used concurrently.
+let receiptPrintWindow: BrowserWindow | null = null;
+function acquireReceiptPrintWindow(): BrowserWindow {
+  if (receiptPrintWindow && !receiptPrintWindow.isDestroyed()) return receiptPrintWindow;
+  receiptPrintWindow = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
+  return receiptPrintWindow;
+}
+function discardReceiptPrintWindow(): void {
+  if (receiptPrintWindow && !receiptPrintWindow.isDestroyed()) receiptPrintWindow.destroy();
+  receiptPrintWindow = null;
+}
+
 async function printReceipt(request: ReceiptPrintRequest): Promise<{ printed: true; printerName: string; copies: number }> {
   if (!hardwareSettings.receiptPrinterName) throw { code: "RECEIPT_PRINTER_NOT_SELECTED", messageAr: "اختر طابعة الإيصالات من الإعدادات أولاً." };
   const printerName = hardwareSettings.receiptPrinterName;
   return enqueuePrintJob(printerName, `receipt:${printerName}:${request.sale.saleId}:${request.copies}`, async () => {
     await requireInstalledReceiptPrinter(printerName);
-    const receiptWindow = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
+    const receiptWindow = acquireReceiptPrintWindow();
+    let reusable = false;
     try {
       await receiptWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(receiptHtml(request, hardwareSettings.receiptPaperWidth))}`);
       const result = await printWebContents(receiptWindow, {
@@ -1922,9 +1945,11 @@ async function printReceipt(request: ReceiptPrintRequest): Promise<{ printed: tr
         copies: request.copies,
       });
       if (!result.success) throw { code: "RECEIPT_PRINT_FAILED", messageAr: result.errorType === "canceled" ? "أُلغيت طباعة الإيصال." : result.errorType === "timeout" ? "استغرقت الطباعة وقتًا أطول من المعتاد ولم تُرسل محاولة جديدة." : "تعذر إرسال الإيصال للطابعة المختارة. تحقق من تعريف الطابعة وورقها." };
+      reusable = true;
       return { printed: true, printerName, copies: request.copies };
     } finally {
-      if (!receiptWindow.isDestroyed()) receiptWindow.destroy();
+      // Start clean after any failure (driver error, timeout, cancel).
+      if (!reusable) discardReceiptPrintWindow();
     }
   });
 }
@@ -1933,7 +1958,8 @@ async function printDeliveryOrder(request: DeliveryOrderPrintRequest): Promise<{
   if (!hardwareSettings.receiptPrinterName) throw { code: "RECEIPT_PRINTER_NOT_SELECTED", messageAr: "اختر طابعة الإيصالات من الإعدادات أولاً." };
   const printerName = hardwareSettings.receiptPrinterName;
   return enqueuePrintJob(printerName, `delivery-order:${printerName}:${request.order.id}:${request.copies}`, async () => {
-    const receiptWindow = new BrowserWindow({ show: false, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
+    const receiptWindow = acquireReceiptPrintWindow();
+    let reusable = false;
     try {
       await receiptWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(deliveryOrderHtml(request, hardwareSettings.receiptPaperWidth))}`);
       const result = await printWebContents(receiptWindow, {
@@ -1945,9 +1971,11 @@ async function printDeliveryOrder(request: DeliveryOrderPrintRequest): Promise<{
         copies: request.copies,
       });
       if (!result.success) throw { code: "DELIVERY_ORDER_PRINT_FAILED", messageAr: result.errorType === "canceled" ? "أُلغيت طباعة ورقة التجهيز." : result.errorType === "timeout" ? "استغرقت طباعة ورقة التجهيز وقتًا أطول من المعتاد." : "تعذر إرسال ورقة التجهيز إلى طابعة الإيصالات." };
+      reusable = true;
       return { printed: true, printerName, copies: request.copies };
     } finally {
-      if (!receiptWindow.isDestroyed()) receiptWindow.destroy();
+      // Start clean after any failure (driver error, timeout, cancel).
+      if (!reusable) discardReceiptPrintWindow();
     }
   });
 }
@@ -2174,6 +2202,9 @@ if (runEmbeddedServer) {
     appIsQuitting = true;
     void stopSerialScanner();
     stopMobilePrintQueue();
+    discardReceiptPrintWindow();
+    drawerRawSpooler.dispose();
+    labelRawSpooler.dispose();
     if (quittingAfterHostStopped || !localHostProcess) return;
     event.preventDefault();
     void stopLocalHost().catch((error) => void recordStartupDiagnostic("local-host-shutdown", error)).finally(() => {
