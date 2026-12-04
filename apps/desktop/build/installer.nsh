@@ -7,9 +7,16 @@
 !macro NabtaCreatePreInstallBackup
   InitPluginsDir
   File "/oname=$PLUGINSDIR\nabta-create-preinstall-backup.ps1" "${BUILD_RESOURCES_DIR}\installer-tools\create-preinstall-backup.ps1"
+  ; The copy and checksum take a few seconds; show why instead of a blank wait.
+  ${IfNot} ${Silent}
+    Banner::show /set 76 "Nabta" "Saving a verified safety copy of your data before updating..."
+  ${EndIf}
   nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\nabta-create-preinstall-backup.ps1" -AppDataPath "$APPDATA" -InstallRoot "$INSTDIR"'
   Pop $0
   Pop $1
+  ${IfNot} ${Silent}
+    Banner::destroy
+  ${EndIf}
   ${If} $0 != 0
     DetailPrint "Nabta data backup failed: $1"
     MessageBox MB_ICONSTOP|MB_OK "Nabta could not create the required data backup. Close Nabta and its background server, then retry. Your data will not be removed.$\r$\n$\r$\nDetails: $1" /SD IDOK
@@ -18,8 +25,37 @@
   ${EndIf}
 !macroend
 
+; The safety copy protects data from the previous version's uninstaller,
+; which runs before the new files are written. With no registered previous
+; version there is no old uninstaller, so a first install opens immediately
+; instead of waiting for PowerShell before the first window is drawn.
+!macro NabtaHasPreviousInstall _result
+  StrCpy ${_result} "0"
+  ReadRegStr $R9 HKLM "${UNINSTALL_REGISTRY_KEY}" UninstallString
+  ${If} $R9 != ""
+    StrCpy ${_result} "1"
+  ${EndIf}
+  ReadRegStr $R9 HKCU "${UNINSTALL_REGISTRY_KEY}" UninstallString
+  ${If} $R9 != ""
+    StrCpy ${_result} "1"
+  ${EndIf}
+  !ifdef UNINSTALL_REGISTRY_KEY_2
+    ReadRegStr $R9 HKLM "${UNINSTALL_REGISTRY_KEY_2}" UninstallString
+    ${If} $R9 != ""
+      StrCpy ${_result} "1"
+    ${EndIf}
+    ReadRegStr $R9 HKCU "${UNINSTALL_REGISTRY_KEY_2}" UninstallString
+    ${If} $R9 != ""
+      StrCpy ${_result} "1"
+    ${EndIf}
+  !endif
+!macroend
+
 !macro customInit
-  !insertmacro NabtaCreatePreInstallBackup
+  !insertmacro NabtaHasPreviousInstall $R8
+  ${If} $R8 == "1"
+    !insertmacro NabtaCreatePreInstallBackup
+  ${EndIf}
 !macroend
 
 ; The new installer is self-contained: no provisioning, tunnel, or cloud key.
