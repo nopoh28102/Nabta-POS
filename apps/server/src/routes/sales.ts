@@ -239,6 +239,9 @@ export function registerSaleRoutes(app: FastifyInstance, db: Database): void {
         for (const label of labels.rows) labelsByBarcode.set(label.barcode, label);
       }
 
+      // now() is fixed for the whole transaction, so the Cairo business date is
+      // read once instead of once per sale line.
+      const cairoToday = (await client.query<{ today: string }>("SELECT (now() AT TIME ZONE 'Africa/Cairo')::date::text AS today")).rows[0]!.today;
       for (const line of quote.lines_json) {
         if (!line.productId || line.manualItem) {
           await client.query(`
@@ -265,9 +268,8 @@ export function registerSaleRoutes(app: FastifyInstance, db: Database): void {
           FOR UPDATE
         `, [balance.warehouse_id, line.productId]);
         const allocations: Array<{ lotId: string; qtyMilli: number }> = [];
-        const cairoDate = await client.query<{ today: string }>("SELECT (now() AT TIME ZONE 'Africa/Cairo')::date::text AS today");
         for (const lot of lots.rows) {
-          if (balance.prevent_expired_sales && lot.expires_on && lot.expires_on < cairoDate.rows[0]!.today) continue;
+          if (balance.prevent_expired_sales && lot.expires_on && lot.expires_on < cairoToday) continue;
           const used = Math.min(remaining, lot.qty_milli);
           if (used > 0) allocations.push({ lotId: lot.id, qtyMilli: used });
           remaining -= used;

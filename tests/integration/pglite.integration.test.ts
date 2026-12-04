@@ -690,6 +690,36 @@ describe("embedded PGlite server", () => {
     expect(catalog.json()).toMatchObject({ products: [expect.objectContaining({ id: productId })] });
   });
 
+  it("refreshes the cached fuzzy index after catalogue writes and resolves scans through the barcode fast path", async () => {
+    const headers = { authorization: `Bearer ${token}` };
+    // Warm the fuzzy index with a misspelled query before the product exists.
+    const before = await app.inject({ method: "GET", url: `/v1/catalog?query=${encodeURIComponent("مكرونهه سباجتي")}`, headers });
+    expect(before.statusCode, before.body).toBe(200);
+    expect((before.json() as { products: Array<{ nameAr: string }> }).products.some((item) => item.nameAr.includes("اسباجتي"))).toBe(false);
+
+    const created = await app.inject({ method: "POST", url: "/v1/products", headers, payload: {
+      nameAr: "مكرونة اسباجتي فاخرة", category: "اختبار البحث", unitKind: "PIECE", priceMinor: 100,
+      wholesalePriceMinor: 50, purchasePackSize: 1, reorderLevelMilli: 0,
+      barcodes: ["0622000000123"], openingQtyMilli: 1_000, openingUnitCostMinor: 50,
+    } });
+    expect(created.statusCode, created.body).toBe(201);
+    const productId = (created.json() as { id: string }).id;
+
+    const after = await app.inject({ method: "GET", url: `/v1/catalog?query=${encodeURIComponent("مكرونهه سباجتي")}`, headers });
+    expect(after.statusCode, after.body).toBe(200);
+    expect((after.json() as { products: Array<{ id: string }> }).products.map((item) => item.id)).toContain(productId);
+
+    // A scanner that drops the leading zero still resolves the exact product.
+    const scan = await app.inject({ method: "GET", url: "/v1/catalog?query=622000000123&limit=10", headers });
+    expect(scan.statusCode, scan.body).toBe(200);
+    expect(scan.json()).toMatchObject({ hasMore: false, products: [expect.objectContaining({ id: productId, barcodes: ["0622000000123"] })] });
+
+    // Unknown codes fall through to the regular search and return nothing.
+    const unknown = await app.inject({ method: "GET", url: "/v1/catalog?query=9999999999990", headers });
+    expect(unknown.statusCode, unknown.body).toBe(200);
+    expect((unknown.json() as { products: unknown[] }).products).toHaveLength(0);
+  });
+
   it("records payroll once, includes it in profit, and protects cash drawer balance", async () => {
     const headers = { authorization: `Bearer ${token}` };
     const employee = await db.query<{ id: string }>("SELECT id FROM users WHERE username = 'owner_embedded'");

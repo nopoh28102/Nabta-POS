@@ -27,7 +27,7 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
     const result = await db.query<SummaryRow>(`
       WITH filtered_sales AS (
         SELECT s.* FROM sales s
-        WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+        WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND s.posted_at >= ($1::date - 1)::timestamptz AND s.posted_at < ($2::date + 2)::timestamptz
           AND ($3::uuid IS NULL OR s.branch_id = $3)
           AND ($4::uuid IS NULL OR s.terminal_id = $4)
           AND ($5::payment_method IS NULL OR EXISTS (SELECT 1 FROM payments p WHERE p.sale_id = s.id AND p.method = $5))
@@ -42,13 +42,13 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
         SELECT COALESCE(sum(sr.total_refund_minor),0)::bigint AS returns,
                COALESCE(sum(sr.cost_reversal_minor),0)::bigint AS returned_cogs
         FROM sale_returns sr JOIN filtered_sales fs ON fs.id = sr.sale_id
-        WHERE (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+        WHERE (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND sr.posted_at >= ($1::date - 1)::timestamptz AND sr.posted_at < ($2::date + 2)::timestamptz
       ), losses AS (
         SELECT COALESCE(sum(srl.cost_minor),0)::bigint AS damaged
         FROM sale_return_lines srl JOIN sale_returns sr ON sr.id = srl.return_id
         JOIN filtered_sales fs ON fs.id = sr.sale_id
         WHERE srl.condition = 'DAMAGED'
-          AND (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+          AND (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND sr.posted_at >= ($1::date - 1)::timestamptz AND sr.posted_at < ($2::date + 2)::timestamptz
       ), expenses AS (
         SELECT COALESCE(sum(cm.amount_minor),0)::bigint AS expenses
         FROM cash_movements cm JOIN shifts sh ON sh.id = cm.shift_id JOIN terminals t ON t.id = sh.terminal_id
@@ -90,7 +90,7 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
     const [summaryResult, dailyResult, paymentResult, productResult, categoryResult, inventoryResult, storeResult, expenseCategoryResult, consumptionResult, payrollResult] = await Promise.all([
       db.query<SummaryRow>(`
         WITH filtered_sales AS (
-          SELECT s.* FROM sales s WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+          SELECT s.* FROM sales s WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND s.posted_at >= ($1::date - 1)::timestamptz AND s.posted_at < ($2::date + 2)::timestamptz
             AND ($3::uuid IS NULL OR s.branch_id = $3) AND ($4::uuid IS NULL OR s.terminal_id = $4)
             AND ($5::payment_method IS NULL OR EXISTS (SELECT 1 FROM payments p WHERE p.sale_id = s.id AND p.method = $5))
         ), sale_totals AS (
@@ -98,10 +98,10 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
             COALESCE(sum(total_minor),0)::bigint sale_net, COALESCE(sum(cost_minor),0)::bigint gross_cogs, count(*)::bigint invoice_count FROM filtered_sales
         ), return_totals AS (
           SELECT COALESCE(sum(sr.total_refund_minor),0)::bigint returns, COALESCE(sum(sr.cost_reversal_minor),0)::bigint returned_cogs
-          FROM sale_returns sr JOIN filtered_sales fs ON fs.id = sr.sale_id WHERE (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+          FROM sale_returns sr JOIN filtered_sales fs ON fs.id = sr.sale_id WHERE (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND sr.posted_at >= ($1::date - 1)::timestamptz AND sr.posted_at < ($2::date + 2)::timestamptz
         ), losses AS (
           SELECT COALESCE(sum(srl.cost_minor),0)::bigint damaged FROM sale_return_lines srl JOIN sale_returns sr ON sr.id = srl.return_id
-          JOIN filtered_sales fs ON fs.id = sr.sale_id WHERE srl.condition = 'DAMAGED' AND (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+          JOIN filtered_sales fs ON fs.id = sr.sale_id WHERE srl.condition = 'DAMAGED' AND (sr.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND sr.posted_at >= ($1::date - 1)::timestamptz AND sr.posted_at < ($2::date + 2)::timestamptz
         ), expenses AS (
           SELECT COALESCE(sum(cm.amount_minor),0)::bigint expenses FROM cash_movements cm JOIN shifts sh ON sh.id = cm.shift_id JOIN terminals t ON t.id = sh.terminal_id
           LEFT JOIN shop_consumptions sc ON sc.cash_movement_id = cm.id
@@ -125,20 +125,20 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
       db.query<{ date: string; net_sales_minor: number; gross_profit_minor: number; invoice_count: number }>(`
         SELECT (s.posted_at AT TIME ZONE 'Africa/Cairo')::date::text date,
           COALESCE(sum(s.total_minor),0)::bigint net_sales_minor, COALESCE(sum(s.total_minor - s.cost_minor),0)::bigint gross_profit_minor, count(*)::bigint invoice_count
-        FROM sales s WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+        FROM sales s WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND s.posted_at >= ($1::date - 1)::timestamptz AND s.posted_at < ($2::date + 2)::timestamptz
           AND ($3::uuid IS NULL OR s.branch_id = $3) AND ($4::uuid IS NULL OR s.terminal_id = $4)
           AND ($5::payment_method IS NULL OR EXISTS (SELECT 1 FROM payments p WHERE p.sale_id = s.id AND p.method = $5))
         GROUP BY 1 ORDER BY 1`, params),
       db.query<{ method: string; amount_minor: number; transaction_count: number }>(`
         SELECT p.method::text method, COALESCE(sum(p.amount_minor),0)::bigint amount_minor, count(*)::bigint transaction_count
-        FROM payments p JOIN sales s ON s.id = p.sale_id WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+        FROM payments p JOIN sales s ON s.id = p.sale_id WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND s.posted_at >= ($1::date - 1)::timestamptz AND s.posted_at < ($2::date + 2)::timestamptz
           AND ($3::uuid IS NULL OR s.branch_id = $3) AND ($4::uuid IS NULL OR s.terminal_id = $4) AND ($5::payment_method IS NULL OR p.method = $5)
         GROUP BY p.method ORDER BY amount_minor DESC`, params),
       db.query<{ name_ar: string; category: string; net_qty_milli: number; net_sales_minor: number; gross_profit_minor: number }>(`
         SELECT sl.name_snapshot name_ar, COALESCE(p.category, 'بيع مباشر غير مسجل') category, COALESCE(sum(sl.qty_milli - sl.returned_qty_milli),0)::bigint net_qty_milli,
           COALESCE(sum(sl.net_minor - sl.refunded_minor),0)::bigint net_sales_minor, COALESCE(sum((sl.net_minor - sl.refunded_minor) - (sl.cost_minor - sl.returned_cost_minor)),0)::bigint gross_profit_minor
         FROM sale_lines sl JOIN sales s ON s.id = sl.sale_id LEFT JOIN products p ON p.id = sl.product_id
-        WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+        WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND s.posted_at >= ($1::date - 1)::timestamptz AND s.posted_at < ($2::date + 2)::timestamptz
           AND ($3::uuid IS NULL OR s.branch_id = $3) AND ($4::uuid IS NULL OR s.terminal_id = $4)
           AND ($5::payment_method IS NULL OR EXISTS (SELECT 1 FROM payments pay WHERE pay.sale_id = s.id AND pay.method = $5))
         GROUP BY sl.name_snapshot, p.category ORDER BY net_sales_minor DESC, sl.name_snapshot LIMIT 20`, params),
@@ -146,7 +146,7 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
         SELECT COALESCE(p.category, 'بيع مباشر غير مسجل') category, COALESCE(sum(sl.net_minor - sl.refunded_minor),0)::bigint net_sales_minor,
           COALESCE(sum((sl.net_minor - sl.refunded_minor) - (sl.cost_minor - sl.returned_cost_minor)),0)::bigint gross_profit_minor
         FROM sale_lines sl JOIN sales s ON s.id = sl.sale_id LEFT JOIN products p ON p.id = sl.product_id
-        WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+        WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND s.posted_at >= ($1::date - 1)::timestamptz AND s.posted_at < ($2::date + 2)::timestamptz
           AND ($3::uuid IS NULL OR s.branch_id = $3) AND ($4::uuid IS NULL OR s.terminal_id = $4)
           AND ($5::payment_method IS NULL OR EXISTS (SELECT 1 FROM payments pay WHERE pay.sale_id = s.id AND pay.method = $5))
         GROUP BY p.category ORDER BY net_sales_minor DESC, p.category LIMIT 20`, params),
@@ -204,7 +204,7 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
         COALESCE((SELECT sum(p.amount_minor) FROM payments p WHERE p.sale_id = s.id),0)::bigint AS payment_minor,
         COALESCE((SELECT sum(sl.net_minor) FROM sale_lines sl WHERE sl.sale_id = s.id),0)::bigint AS lines_minor
       FROM sales s
-      WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date
+      WHERE (s.posted_at AT TIME ZONE 'Africa/Cairo')::date BETWEEN $1::date AND $2::date AND s.posted_at >= ($1::date - 1)::timestamptz AND s.posted_at < ($2::date + 2)::timestamptz
         AND (s.total_minor <> COALESCE((SELECT sum(p.amount_minor) FROM payments p WHERE p.sale_id = s.id),0)
           OR s.total_minor <> COALESCE((SELECT sum(sl.net_minor) FROM sale_lines sl WHERE sl.sale_id = s.id),0))
     `, [filters.from, filters.to]);
@@ -228,6 +228,7 @@ export function registerReportRoutes(app: FastifyInstance, db: Database): void {
         COUNT(DISTINCT COALESCE(customer_id::text, id::text))::int AS today_customer_count
       FROM sales
       WHERE (posted_at AT TIME ZONE 'Africa/Cairo')::date = CURRENT_DATE
+        AND posted_at >= (CURRENT_DATE - 1)::timestamptz AND posted_at < (CURRENT_DATE + 2)::timestamptz
     `);
     const productsCount = await db.query<{ count: number }>(`
       SELECT COUNT(*)::int AS count FROM products WHERE active = true

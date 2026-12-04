@@ -220,20 +220,54 @@ export function matchesArabicGuessing(text: string, query: string): boolean {
  * words that merely share one or two letters.
  */
 export function scoreArabicFuzzyMatch(text: string, query: string): number {
-  const normalizedText = normalizeArabicSearch(text);
+  return compileArabicFuzzyQuery(query)(normalizeArabicSearch(text));
+}
+
+/**
+ * Pre-compiles a fuzzy query once so it can be scored against many product
+ * texts that were normalized ahead of time (see `normalizeArabicSearch`).
+ * Produces exactly the same scores as `scoreArabicFuzzyMatch`; it only avoids
+ * re-normalizing the query and rebuilding token variants for every candidate.
+ */
+export function compileArabicFuzzyQuery(query: string): (normalizedText: string, textTokens?: readonly string[]) => number {
   const normalizedQuery = normalizeArabicSearch(query);
-  if (!normalizedText || !normalizedQuery || normalizedQuery.length < 3) return 0;
-  if (normalizedText.includes(normalizedQuery)) return 1;
-
-  const textTokens = normalizedText.split(/\s+/).filter((token) => token.length >= 2);
+  if (!normalizedQuery || normalizedQuery.length < 3) return () => 0;
   const queryTokens = normalizedQuery.split(/\s+/).filter((token) => token.length >= 3);
-  if (!textTokens.length || !queryTokens.length) return 0;
-
-  const tokenScores = queryTokens.map((queryToken) => {
-    const variants = extractTokenVariants(queryToken).filter((variant) => variant.length >= 3);
-    let best = 0;
-    for (const textToken of textTokens) {
+  const tokenVariants = queryTokens.map((queryToken) => extractTokenVariants(queryToken).filter((variant) => variant.length >= 3));
+  const variantCharCounts = new Map<string, Map<string, number>>();
+  for (const variants of tokenVariants) for (const variant of variants) {
+    const counts = new Map<string, number>();
+    for (const character of variant) counts.set(character, (counts.get(character) ?? 0) + 1);
+    variantCharCounts.set(variant, counts);
+  }
+  // Multiset character overlap. Substring/subsequence matches need the whole
+  // shorter word to be shared, and edit distance is at least
+  // max(length) - overlap, so pairs failing both bounds always score 0 and
+  // the Levenshtein table can be skipped without changing any result.
+  const sharedCharacters = (variant: string, textToken: string): number => {
+    const counts = variantCharCounts.get(variant)!;
+    const used = new Map<string, number>();
+    let shared = 0;
+    for (const character of textToken) {
+      const taken = used.get(character) ?? 0;
+      if ((counts.get(character) ?? 0) > taken) { shared += 1; used.set(character, taken + 1); }
+    }
+    return shared;
+  };
+  // A catalog repeats the same words (brands, sizes, categories) thousands of
+  // times. The best score of each query token against one text token is pure,
+  // so it is memoized per compiled query; taking the max over a text's tokens
+  // afterwards yields exactly the same result as the direct nested loop.
+  const pairScores = new Map<string, number[]>();
+  const scoreTextToken = (textToken: string): number[] => {
+    const cached = pairScores.get(textToken);
+    if (cached) return cached;
+    const scores = tokenVariants.map((variants) => {
+      let best = 0;
       for (const variant of variants) {
+        const longest = Math.max(variant.length, textToken.length);
+        const shared = sharedCharacters(variant, textToken);
+        if (shared < Math.min(variant.length, textToken.length) && longest - shared > (longest <= 4 ? 1 : longest <= 8 ? 2 : 3)) continue;
         if (textToken.includes(variant) || variant.includes(textToken)) {
           best = Math.max(best, Math.min(variant.length, textToken.length) / Math.max(variant.length, textToken.length));
           continue;
@@ -252,17 +286,39 @@ export function scoreArabicFuzzyMatch(text: string, query: string): number {
         const distance = boundedLevenshtein(variant, textToken, maxDistance);
         if (distance <= maxDistance) best = Math.max(best, 1 - distance / length);
       }
-    }
-    return best;
-  });
+      return best;
+    });
+    if (pairScores.size < 200_000) pairScores.set(textToken, scores);
+    return scores;
+  };
 
-  const average = tokenScores.reduce((sum, score) => sum + score, 0) / tokenScores.length;
-  const strongest = Math.max(...tokenScores);
-  // One confidently recognised word is useful for a cashier even when an
-  // extra word was omitted or typed differently; multiple words still need a
-  // reasonable overall match to avoid noisy results.
-  if (queryTokens.length === 1) return strongest >= 0.7 ? strongest : 0;
-  return strongest >= 0.82 && average >= 0.52 ? average : 0;
+  return (normalizedText: string, preSplitTokens?: readonly string[]): number => {
+    if (!normalizedText) return 0;
+    if (normalizedText.includes(normalizedQuery)) return 1;
+    const textTokens = preSplitTokens ?? splitFuzzyTextTokens(normalizedText);
+    if (!textTokens.length || !queryTokens.length) return 0;
+
+    const tokenScores = new Array<number>(queryTokens.length).fill(0);
+    for (const textToken of textTokens) {
+      const scores = scoreTextToken(textToken);
+      for (let index = 0; index < scores.length; index += 1) {
+        if (scores[index]! > tokenScores[index]!) tokenScores[index] = scores[index]!;
+      }
+    }
+
+    const average = tokenScores.reduce((sum, score) => sum + score, 0) / tokenScores.length;
+    const strongest = Math.max(...tokenScores);
+    // One confidently recognised word is useful for a cashier even when an
+    // extra word was omitted or typed differently; multiple words still need a
+    // reasonable overall match to avoid noisy results.
+    if (queryTokens.length === 1) return strongest >= 0.7 ? strongest : 0;
+    return strongest >= 0.82 && average >= 0.52 ? average : 0;
+  };
+}
+
+/** Splits an already-normalized text into the tokens the fuzzy scorer uses. */
+export function splitFuzzyTextTokens(normalizedText: string): string[] {
+  return normalizedText.split(/\s+/).filter((token) => token.length >= 2);
 }
 
 function isSubsequence(needle: string, haystack: string): boolean {
