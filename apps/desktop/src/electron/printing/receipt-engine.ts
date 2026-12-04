@@ -52,7 +52,11 @@ export function resolveReceiptDimensions(paperWidth: "58" | "80"): ReceiptDimens
   };
 }
 
-export function receiptHtml(request: ReceiptPrintRequest, paperWidth: "58" | "80"): string {
+/**
+ * invoiceBarcodeSvg: a Code 128 symbol of the invoice number. Scanning it in
+ * the quick-return window opens the invoice without typing its number.
+ */
+export function receiptHtml(request: ReceiptPrintRequest, paperWidth: "58" | "80", invoiceBarcodeSvg = ""): string {
   const { sale, storeName } = request;
   const dims = resolveReceiptDimensions(paperWidth);
   const branding = request.branding ?? { logoDataUrl: "", receiptPhone: "", whatsappPhone: "", socialHandle: "", receiptFooter: "شكراً لزيارتكم" };
@@ -157,8 +161,10 @@ export function receiptHtml(request: ReceiptPrintRequest, paperWidth: "58" | "80
     .paid-change b { display: block; margin-top: .5mm; font-size: ${paperWidth === "58" ? "10" : "11"}pt; }
     footer { margin-top: 3mm; padding: 2.2mm 0 1mm; border-top: 1px dashed #555; text-align: center; color: #222; font-size: ${paperWidth === "58" ? "9" : "10.5"}pt; font-weight: 800; }
     footer small { display: block; margin-top: 1mm; color: #555; font-size: 7pt; font-weight: 500; }
+    .invoice-barcode { margin-top: 2.4mm; text-align: center; line-height: 0; }
+    .invoice-barcode svg { width: 82%; height: 9mm; }
     @media print { .receipt { break-inside: avoid; } }
-  </style></head><body><article class="receipt"><div class="rule"></div><header><div class="brand-row">${mark}<h1>${escapeReceiptHtml(storeName)}</h1><p class="store-subtitle">مواد غذائية ومنتجات منزلية</p></div><span class="receipt-kind">فاتورة بيع</span>${contacts ? `<div class="contacts">${contacts}</div>` : ""}<div class="invoice-box"><span>رقم الفاتورة<b dir="ltr">${escapeReceiptHtml(sale.invoiceNo)}</b></span><span>تاريخ العملية<b>${escapeReceiptHtml(printedAt)}</b></span></div></header><div class="items-title">تفاصيل المشتريات — ${itemCount} أصناف</div><section class="items">${rows}</section><section class="summary"><p><span>إجمالي الأصناف</span><span dir="ltr">${escapeReceiptHtml(formatReceiptMoney(sale.subtotalMinor))}</span></p>${sale.discountMinor ? `<p><span>الخصم</span><span dir="ltr">− ${escapeReceiptHtml(formatReceiptMoney(sale.discountMinor))}</span></p>` : ""}<p class="total"><span>إجمالي المطلوب</span><span dir="ltr">${escapeReceiptHtml(formatReceiptMoney(sale.totalMinor))}</span></p><div class="paid-change"><p><span>المدفوع</span><b dir="ltr">${escapeReceiptHtml(formatReceiptMoney(sale.paidMinor))}</b></p><p><span>الباقي</span><b dir="ltr">${escapeReceiptHtml(formatReceiptMoney(sale.changeMinor))}</b></p></div></section><footer>✦ ${escapeReceiptHtml(branding.receiptFooter || "شكراً لزيارتكم")} ✦<small>نتمنى لكم دائماً مستلزمات أفضل</small></footer></article></body></html>`;
+  </style></head><body><article class="receipt"><div class="rule"></div><header><div class="brand-row">${mark}<h1>${escapeReceiptHtml(storeName)}</h1><p class="store-subtitle">مواد غذائية ومنتجات منزلية</p></div><span class="receipt-kind">فاتورة بيع</span>${contacts ? `<div class="contacts">${contacts}</div>` : ""}<div class="invoice-box"><span>رقم الفاتورة<b dir="ltr">${escapeReceiptHtml(sale.invoiceNo)}</b></span><span>تاريخ العملية<b>${escapeReceiptHtml(printedAt)}</b></span></div></header><div class="items-title">تفاصيل المشتريات — ${itemCount} أصناف</div><section class="items">${rows}</section><section class="summary"><p><span>إجمالي الأصناف</span><span dir="ltr">${escapeReceiptHtml(formatReceiptMoney(sale.subtotalMinor))}</span></p>${sale.discountMinor ? `<p><span>الخصم</span><span dir="ltr">− ${escapeReceiptHtml(formatReceiptMoney(sale.discountMinor))}</span></p>` : ""}<p class="total"><span>إجمالي المطلوب</span><span dir="ltr">${escapeReceiptHtml(formatReceiptMoney(sale.totalMinor))}</span></p><div class="paid-change"><p><span>المدفوع</span><b dir="ltr">${escapeReceiptHtml(formatReceiptMoney(sale.paidMinor))}</b></p><p><span>الباقي</span><b dir="ltr">${escapeReceiptHtml(formatReceiptMoney(sale.changeMinor))}</b></p></div></section>${invoiceBarcodeSvg ? `<div class="invoice-barcode" aria-label="باركود رقم الفاتورة">${invoiceBarcodeSvg}</div>` : ""}<footer>✦ ${escapeReceiptHtml(branding.receiptFooter || "شكراً لزيارتكم")} ✦<small>نتمنى لكم دائماً مستلزمات أفضل</small></footer></article></body></html>`;
 }
 
 /**

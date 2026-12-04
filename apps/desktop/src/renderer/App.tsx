@@ -1282,6 +1282,252 @@ function ProductCreateModal({
   );
 }
 
+interface QuickReturnSale {
+  sale_id: string;
+  invoice_no: string;
+  lines: Array<{
+    id: string;
+    productId: string;
+    barcodes?: string[];
+    nameAr: string;
+    qtyMilli: number;
+    returnedQtyMilli: number;
+    netMinor: number;
+    unitKind: "PIECE" | "WEIGHT";
+  }>;
+}
+
+interface QuickReturnLine {
+  qtyMilli: number;
+  condition: "RESTOCK" | "DAMAGED";
+}
+
+function quickReturnQtyLabel(qtyMilli: number, unitKind: "PIECE" | "WEIGHT"): string {
+  return unitKind === "PIECE" ? String(qtyMilli / 1000) : (qtyMilli / 1000).toFixed(3).replace(/\.?0+$/u, "");
+}
+
+/**
+ * Quick return from the sales screen (F9): scan the receipt's invoice
+ * barcode (or type its number), then scan the returned items. Every scan
+ * adds one piece (weighted lines take their whole remaining weight, which
+ * can be edited). One confirmation posts all lines as a single return that
+ * puts sound items back in stock and refunds through the original payment,
+ * exactly like the full returns screen; the server re-checks every limit.
+ */
+function QuickReturnDialog({
+  shift,
+  lookupProducts,
+  onClose,
+  onPosted,
+  onOpenShift,
+}: {
+  shift: Shift | null;
+  lookupProducts: (query: string, cursor?: string) => Promise<CatalogPage>;
+  onClose: () => void;
+  onPosted: () => Promise<void>;
+  onOpenShift: () => void;
+}): ReactNode {
+  const [sale, setSale] = useState<QuickReturnSale | null>(null);
+  const [selected, setSelected] = useState<Record<string, QuickReturnLine>>({});
+  const [code, setCode] = useState("");
+  const [reason, setReason] = useState("مرتجع عميل");
+  const [message, setMessage] = useState<{ tone: "info" | "warning"; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const scanRef = useRef<HTMLInputElement | null>(null);
+  const submission = useSubmissionKey();
+
+  useEffect(() => { scanRef.current?.focus(); }, [sale]);
+
+  const remaining = (line: QuickReturnSale["lines"][number]) => line.qtyMilli - line.returnedQtyMilli;
+  const chosen = sale ? sale.lines.filter((line) => (selected[line.id]?.qtyMilli ?? 0) > 0) : [];
+  const estimateMinor = chosen.reduce((sum, line) => sum + Math.round((line.netMinor * selected[line.id]!.qtyMilli) / line.qtyMilli), 0);
+
+  function addLine(line: QuickReturnSale["lines"][number]): void {
+    const left = remaining(line);
+    const current = selected[line.id]?.qtyMilli ?? 0;
+    if (left <= 0) { setMessage({ tone: "warning", text: `«${line.nameAr}» مُرتجع بالكامل من هذه الفاتورة.` }); return; }
+    const next = line.unitKind === "PIECE" ? current + 1000 : left;
+    if (next > left) { setMessage({ tone: "warning", text: `لا يمكن إرجاع أكثر من ${quickReturnQtyLabel(left, line.unitKind)} من «${line.nameAr}».` }); return; }
+    setSelected((prev) => ({ ...prev, [line.id]: { qtyMilli: next, condition: prev[line.id]?.condition ?? "RESTOCK" } }));
+    setMessage({ tone: "info", text: `أضيف «${line.nameAr}» (${quickReturnQtyLabel(next, line.unitKind)}).` });
+  }
+
+  async function openInvoice(invoiceNo: string): Promise<void> {
+    const found = await invoke<QuickReturnSale>({ operation: "sales.lookup", payload: { invoiceNo } });
+    setSale(found);
+    setSelected({});
+    submission.done();
+    setMessage({ tone: "info", text: `فاتورة ${found.invoice_no}: امسح الأصناف المرتجعة الآن.` });
+  }
+
+  async function scan(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    const value = code.trim();
+    setCode("");
+    if (!value || busyRef.current) return;
+    try {
+      if (!sale) { await openInvoice(value); return; }
+      // A second receipt scanned by mistake switches invoices only when nothing is selected yet.
+      const byBarcode = sale.lines.filter((line) => line.barcodes?.includes(value));
+      let candidates = byBarcode;
+      if (candidates.length === 0) {
+        const page = await lookupProducts(value);
+        const ids = new Set(page.products.map((product) => product.id));
+        candidates = sale.lines.filter((line) => ids.has(line.productId));
+      }
+      const line = candidates.find((item) => remaining(item) - (selected[item.id]?.qtyMilli ?? 0) > 0) ?? candidates[0];
+      if (line) { addLine(line); return; }
+      if (chosen.length === 0) {
+        try { await openInvoice(value); return; } catch { /* not an invoice either */ }
+      }
+      setMessage({ tone: "warning", text: "هذا الصنف غير موجود في الفاتورة المفتوحة." });
+    } catch (cause) {
+      setMessage({ tone: "warning", text: errorMessage(cause) });
+    }
+  }
+
+  async function confirm(): Promise<void> {
+    if (!sale || !shift || chosen.length === 0 || busyRef.current) return;
+    if (reason.trim().length < 3) { setMessage({ tone: "warning", text: "اكتب سبب المرتجع (3 أحرف على الأقل)." }); return; }
+    const payload = {
+      saleId: sale.sale_id,
+      return: {
+        shiftId: shift.id,
+        lines: chosen.map((line) => ({ saleLineId: line.id, qtyMilli: selected[line.id]!.qtyMilli, condition: selected[line.id]!.condition })),
+        reason: reason.trim(),
+      },
+    };
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      const result = await invoke<{ totalRefundMinor: number }>({ operation: "sales.return", payload: { ...payload, idempotencyKey: submission.keyFor(payload) } });
+      submission.done();
+      await onPosted().catch(() => undefined);
+      setSale(null);
+      setSelected({});
+      setMessage({ tone: "info", text: `تم تسجيل المرتجع. المبلغ المسترد: ${formatMoney(result.totalRefundMinor)}. امسح فاتورة أخرى أو اضغط Esc.` });
+    } catch (cause) {
+      setMessage({ tone: "warning", text: errorMessage(cause) });
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+      scanRef.current?.focus();
+    }
+  }
+
+  return (
+    <div className="modal-backdrop">
+      <div
+        className="modal quick-return-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="quick-return-title"
+        onKeyDown={(event) => {
+          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); }
+          if (event.key === "F9" || (event.key === "Enter" && event.ctrlKey)) { event.preventDefault(); event.stopPropagation(); void confirm(); }
+        }}
+      >
+        <h2 id="quick-return-title">↩ مرتجع سريع <kbd>F9</kbd></h2>
+        {!shift ? (
+          <>
+            <p className="notice warning">يجب فتح وردية قبل تسجيل المرتجع، لأن المبلغ يُرد من الدرج.</p>
+            <div className="modal-actions">
+              <button type="button" onClick={onClose}>إغلاق</button>
+              <button type="button" className="primary" onClick={() => { onClose(); onOpenShift(); }}>فتح وردية</button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p className="hint">
+              {sale
+                ? <>فاتورة <b dir="ltr">{sale.invoice_no}</b> — امسح باركود كل صنف مرتجع؛ كل مسحة تضيف قطعة.</>
+                : "امسح باركود الفاتورة من الإيصال أو اكتب رقمها ثم Enter."}
+            </p>
+            <form onSubmit={(event) => void scan(event)}>
+              <Field label={sale ? "باركود الصنف" : "رقم الفاتورة"}>
+                <input
+                  ref={scanRef}
+                  value={code}
+                  onChange={(event) => setCode(event.target.value)}
+                  dir="ltr"
+                  autoFocus
+                  autoComplete="off"
+                  aria-label={sale ? "باركود الصنف المرتجع" : "رقم الفاتورة"}
+                  placeholder={sale ? "امسح الصنف…" : "امسح الإيصال…"}
+                />
+              </Field>
+            </form>
+            {message && <p className={`notice ${message.tone === "warning" ? "warning" : ""}`} aria-live="polite">{message.text}</p>}
+            {sale && (
+              <table className="quick-return-lines">
+                <thead><tr><th>الصنف</th><th>المتاح</th><th>المرتجع</th><th>الحالة</th></tr></thead>
+                <tbody>
+                  {sale.lines.map((line) => {
+                    const entry = selected[line.id];
+                    const left = remaining(line);
+                    return (
+                      <tr key={line.id} className={entry?.qtyMilli ? "selected" : left <= 0 ? "done" : ""}>
+                        <td><button type="button" className="link-button" disabled={left <= 0} onClick={() => addLine(line)} title="إضافة قطعة">{line.nameAr}</button></td>
+                        <td dir="ltr">{quickReturnQtyLabel(left, line.unitKind)}</td>
+                        <td>
+                          <input
+                            className="quick-return-qty"
+                            dir="ltr"
+                            inputMode="decimal"
+                            aria-label={`كمية مرتجع ${line.nameAr}`}
+                            value={entry ? quickReturnQtyLabel(entry.qtyMilli, line.unitKind) : ""}
+                            placeholder="0"
+                            disabled={left <= 0}
+                            onChange={(event) => {
+                              const text = event.target.value;
+                              try {
+                                const qty = text.trim() === "" ? 0 : qtyFromInput(text);
+                                if (qty > left || (line.unitKind === "PIECE" && qty % 1000 !== 0)) throw new Error();
+                                setSelected((prev) => ({ ...prev, [line.id]: { qtyMilli: qty, condition: prev[line.id]?.condition ?? "RESTOCK" } }));
+                              } catch {
+                                setMessage({ tone: "warning", text: `كمية غير صحيحة لـ «${line.nameAr}» (المتاح ${quickReturnQtyLabel(left, line.unitKind)}).` });
+                              }
+                            }}
+                          />
+                        </td>
+                        <td>
+                          <select
+                            aria-label={`حالة ${line.nameAr}`}
+                            value={entry?.condition ?? "RESTOCK"}
+                            disabled={!entry?.qtyMilli}
+                            onChange={(event) => setSelected((prev) => ({ ...prev, [line.id]: { qtyMilli: prev[line.id]?.qtyMilli ?? 0, condition: event.target.value as "RESTOCK" | "DAMAGED" } }))}
+                          >
+                            <option value="RESTOCK">سليم — يرجع للمخزون</option>
+                            <option value="DAMAGED">تالف — لا يرجع للبيع</option>
+                          </select>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+            {sale && (
+              <Field label="سبب المرتجع">
+                <input value={reason} onChange={(event) => setReason(event.target.value)} maxLength={250} />
+              </Field>
+            )}
+            {chosen.length > 0 && <p className="quick-return-total">المسترد التقريبي: <b>{formatMoney(estimateMinor)}</b> <small>(يُحسب نهائيًا بنفس طريقة دفع الفاتورة)</small></p>}
+            <div className="modal-actions">
+              <button type="button" onClick={onClose} disabled={busy}>إغلاق <kbd>Esc</kbd></button>
+              {sale && <button type="button" onClick={() => { setSale(null); setSelected({}); setMessage(null); submission.done(); }} disabled={busy}>فاتورة أخرى</button>}
+              <button type="button" className="primary" disabled={busy || chosen.length === 0} onClick={() => void confirm()}>
+                {busy ? "جارٍ التسجيل…" : <>تأكيد المرتجع <kbd>F9</kbd></>}
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function PosScreen({
   products,
   shift,
@@ -1407,6 +1653,7 @@ function PosScreen({
   const [newProductBarcode, setNewProductBarcode] = useState("");
   const [newProductName, setNewProductName] = useState("");
   const [quickSaleProductOpen, setQuickSaleProductOpen] = useState(false);
+  const [quickReturnOpen, setQuickReturnOpen] = useState(false);
   const [quickSaleProductSaving, setQuickSaleProductSaving] = useState(false);
   const [quickSaleProductError, setQuickSaleProductError] = useState("");
   const [pendingScan, setPendingScan] = useState("");
@@ -2231,6 +2478,8 @@ function PosScreen({
     function shortcut(event: KeyboardEvent): void {
       const target = event.target as HTMLElement | null;
       const typing = Boolean(target?.closest("input, textarea, select, [contenteditable='true']"));
+      // The quick-return window owns the keyboard (scanner, F9, Esc) while open.
+      if (quickReturnOpen) return;
       if ((event.key === "F2" || (event.code === "KeyF" && !typing && !event.ctrlKey && !event.altKey && !event.metaKey))) {
         event.preventDefault();
         searchRef.current?.focus();
@@ -2240,6 +2489,10 @@ function PosScreen({
         event.stopPropagation();
         setQuickSaleProductError("");
         setQuickSaleProductOpen(true);
+      }
+      if ((event.key === "F9" || event.code === "F9") && !quickReturnOpen) {
+        event.preventDefault();
+        setQuickReturnOpen(true);
       }
       if (event.key === "F4") {
         event.preventDefault();
@@ -2465,6 +2718,15 @@ function PosScreen({
               title="إضافة صنف جديد سريعًا إلى الفاتورة (F6)"
             >
               + صنف سريع <kbd>F6</kbd>
+            </button>
+
+            <button
+              type="button"
+              className="toolbar-action-btn"
+              onClick={() => setQuickReturnOpen(true)}
+              title="مرتجع سريع: امسح الإيصال ثم الأصناف المرتجعة (F9)"
+            >
+              ↩ مرتجع سريع <kbd>F9</kbd>
             </button>
 
             <div className="catalog-toolbar-actions">
@@ -3017,6 +3279,17 @@ function PosScreen({
             setNewProductName("");
             setNotice(`تم حفظ «${product.nameAr}» وإضافته إلى مسار البيع الحالي.`);
             add(product);
+          }}
+        />
+      )}
+      {quickReturnOpen && (
+        <QuickReturnDialog
+          shift={shift}
+          lookupProducts={lookupProducts}
+          onClose={() => { setQuickReturnOpen(false); window.setTimeout(() => searchRef.current?.focus(), 0); }}
+          onOpenShift={onOpenShift}
+          onPosted={async () => {
+            await Promise.all([refreshProducts(), refreshShift(), refreshPosMetrics ? refreshPosMetrics() : Promise.resolve()]);
           }}
         />
       )}

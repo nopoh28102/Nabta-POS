@@ -220,6 +220,32 @@ describe("ledger invariants across a trading day", () => {
     expect(await violations()).toEqual([]);
   });
 
+  it("quick return: the invoice lookup carries barcodes, and scanned items post as one return back to stock", async () => {
+    const tea = (await ok("POST", "/v1/products", { nameAr: "شاي مرتجع سريع", category: "اختبار", unitKind: "PIECE", priceMinor: 3_000, reorderLevelMilli: 0, barcodes: ["2900000000042"], openingQtyMilli: 10_000, openingUnitCostMinor: 2_000 })).id as string;
+    const rice = (await ok("POST", "/v1/products", { nameAr: "أرز مرتجع سريع", category: "اختبار", unitKind: "WEIGHT", priceMinor: 4_000, reorderLevelMilli: 0, barcodes: ["2900000000059"], openingQtyMilli: 10_000, openingUnitCostMinor: 2_500 })).id as string;
+    const sale = await sell([{ productId: tea, qtyMilli: 3_000 }, { productId: rice, qtyMilli: 1_500 }], (total) => [{ method: "CASH", amountMinor: total, tenderedMinor: total }]);
+    const found = await ok("GET", `/v1/sales/lookup?invoiceNo=${encodeURIComponent(sale.invoiceNo)}`);
+    const teaLine = found.lines.find((line: { barcodes: string[] }) => line.barcodes.includes("2900000000042"));
+    const riceLine = found.lines.find((line: { productId: string }) => line.productId === rice);
+    expect(teaLine?.productId).toBe(tea);
+    expect(riceLine?.barcodes).toEqual(["2900000000059"]);
+    const stockBefore = await one<{ qty: string }>("SELECT qty_milli::text qty FROM stock_balances WHERE product_id = $1", [tea]);
+    const key = randomUUID();
+    const body = { shiftId, reason: "مرتجع عميل", lines: [
+      { saleLineId: teaLine.id, qtyMilli: 2_000, condition: "RESTOCK" },
+      { saleLineId: riceLine.id, qtyMilli: 1_500, condition: "DAMAGED" },
+    ] };
+    const posted = await ok("POST", `/v1/sales/${sale.saleId}/returns`, body, { "idempotency-key": key });
+    // The window resends the same key if the first answer was lost: no second refund.
+    const repeated = await ok("POST", `/v1/sales/${sale.saleId}/returns`, body, { "idempotency-key": key });
+    expect(repeated.returnId).toBe(posted.returnId);
+    const stockAfter = await one<{ qty: string }>("SELECT qty_milli::text qty FROM stock_balances WHERE product_id = $1", [tea]);
+    expect(Number(stockAfter.qty) - Number(stockBefore.qty)).toBe(2_000);
+    const again = await ok("GET", `/v1/sales/lookup?invoiceNo=${encodeURIComponent(sale.invoiceNo)}`);
+    expect(again.lines.find((line: { id: string }) => line.id === teaLine.id).returnedQtyMilli).toBe(2_000);
+    expect(await violations()).toEqual([]);
+  });
+
   it("closes the shift with the drawer total the documents imply", async () => {
     const expected = await one<{ v: string }>(`
       SELECT (s.opening_minor

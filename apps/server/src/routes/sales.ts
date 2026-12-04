@@ -408,7 +408,9 @@ export function registerSaleRoutes(app: FastifyInstance, db: Database): void {
     if (!invoiceNo) throw new ApiError(400, "INVOICE_REQUIRED", "رقم الفاتورة مطلوب");
     const sale = await db.query(`
       SELECT s.id AS sale_id, s.invoice_no, s.subtotal_minor, s.discount_minor, s.total_minor, s.posted_at,
-             jsonb_agg(jsonb_build_object('id', sl.id, 'nameAr', sl.name_snapshot, 'unitKind', sl.unit_kind_snapshot, 'saleUnit', sl.sale_unit_snapshot, 'packageSize', sl.sale_package_size_snapshot,
+             jsonb_agg(jsonb_build_object('id', sl.id, 'productId', sl.product_id,
+               'barcodes', (SELECT coalesce(jsonb_agg(pb.barcode ORDER BY pb.barcode), '[]'::jsonb) FROM product_barcodes pb WHERE pb.product_id = sl.product_id),
+               'nameAr', sl.name_snapshot, 'unitKind', sl.unit_kind_snapshot, 'saleUnit', sl.sale_unit_snapshot, 'packageSize', sl.sale_package_size_snapshot,
                'qtyMilli', sl.qty_milli, 'unitPriceMinor', sl.unit_price_minor, 'grossMinor', sl.gross_minor,
                'discountMinor', sl.discount_minor, 'netMinor', sl.net_minor,
                'returnedQtyMilli', sl.returned_qty_milli) ORDER BY sl.id) AS lines

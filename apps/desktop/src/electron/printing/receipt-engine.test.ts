@@ -119,4 +119,10 @@ describe("Receipt Engine — Thermal Receipt Geometry and Layout", () => {
     expect(html).toContain("width: 48mm;");
     expect(html).toContain("padding: 2.5mm 2.5mm 3.5mm;");
   });
+
+  it("prints the invoice barcode above the footer only when one is supplied (for quick returns)", () => {
+    const withBarcode = receiptHtml(sampleRequest, "80", "<svg data-test=\"invoice\"></svg>");
+    expect(withBarcode).toContain('<div class="invoice-barcode" aria-label="باركود رقم الفاتورة"><svg data-test="invoice"></svg></div><footer>');
+    expect(receiptHtml(sampleRequest, "80")).not.toContain('class="invoice-barcode"');
+  });
 });

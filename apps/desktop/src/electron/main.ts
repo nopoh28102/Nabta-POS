@@ -1705,6 +1705,17 @@ export function legacyProductLabelHtml(request: ProductLabelPrintRequest): strin
     @page{size:${width}mm ${height}mm;margin:0}body{margin:0;font-family:Arial,"Segoe UI",sans-serif}.label{box-sizing:border-box;width:${width}mm;height:${height}mm;padding:${tiny ? 1 : 2.5}mm;text-align:center;overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center}.name{font-size:${layout.name}px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}.price{font-size:${layout.price}px;font-weight:800;margin:${layout.gap}mm 0}.barcode{line-height:0}.barcode svg{width:calc(${width}mm - ${tiny ? 3 : 7}mm);height:${layout.barcode}mm}.code{font-family:monospace;font-size:${layout.code}px;letter-spacing:${tiny ? .1 : .35}px;direction:ltr;line-height:1.15}</style></head><body><section class="label"><div class="name">${escapeReportHtml(request.nameAr)}</div>${priceMarkup}<div class="barcode">${barcode}</div><div class="code">${escapeReportHtml(request.barcode)}</div></section></body></html>`;
 }
 
+/** Code 128 of the invoice number for the receipt; empty if it cannot be drawn. */
+function invoiceBarcodeSvg(invoiceNo: string): string {
+  if (!/^[ -~]{1,40}$/u.test(invoiceNo)) return "";
+  try {
+    const svg = bwipjs.toSVG({ bcid: "code128", text: invoiceNo, includetext: false, height: 9, scaleX: 2, scaleY: 2, paddingwidth: 0, paddingheight: 0, backgroundcolor: "FFFFFF", barcolor: "000000" });
+    return svg.replace("<svg ", '<svg preserveAspectRatio="none" ');
+  } catch {
+    return "";
+  }
+}
+
 function isValidEan13(value: string): boolean {
   if (!/^\d{13}$/u.test(value)) return false;
   let total = 0;
@@ -2036,7 +2047,7 @@ async function printReceipt(request: ReceiptPrintRequest): Promise<{ printed: tr
     const receiptWindow = acquireReceiptPrintWindow();
     let reusable = false;
     try {
-      await receiptWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(receiptHtml(request, hardwareSettings.receiptPaperWidth))}`);
+      await receiptWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(receiptHtml(request, hardwareSettings.receiptPaperWidth, invoiceBarcodeSvg(request.sale.invoiceNo)))}`);
       const result = await printWebContents(receiptWindow, {
         silent: true,
         printBackground: true,
