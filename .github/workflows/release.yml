@@ -14,7 +14,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Signed releases need SignPath. Until it is configured, releases are
+  # published by hand, and this workflow is skipped (not failed) on their
+  # tags. It still never publishes an unsigned build by itself.
+  signing-configured:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - name: هل إعدادات SignPath موجودة؟
+        id: check
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          if [ -n "$SIGNPATH_API_TOKEN" ] && [ -n "$SIGNPATH_ORGANIZATION_ID" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=SignPath غير مُعد::تم تخطي البناء الموقّع لهذا الوسم. أضف SIGNPATH_API_TOKEN وإعدادات SignPath لتفعيل الإصدارات الموقّعة تلقائيًا."
+            echo "### تم تخطي الإصدار الموقّع: إعدادات SignPath غير موجودة. الإصدار (إن وُجد) نُشر يدويًا." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   release-windows:
+    needs: signing-configured
+    if: needs.signing-configured.outputs.ready == 'true'
     runs-on: windows-latest
     timeout-minutes: 300
     steps:
