@@ -14,7 +14,7 @@ import { createComprehensiveReportWorkbook, createExpiryWorkbook, createInventor
 import { createLabelLayout, createLabelRasterHtml, createTsplGapCalibrationJob, createTsplNativeBarcodeJob, createTsplRasterJob, encodeXp233bTsplBitmap, type LabelPrinterProfile } from "./printing/label-engine.js";
 import { deliveryOrderHtml, formatQtyForReceipt, purchaseReceiptThermalHtml, receiptHtml } from "./printing/receipt-engine.js";
 import { PersistentWindowsRawSpooler } from "./printing/raw-spooler.js";
-import { SilentUpdateController, updateOnLaunch, updateScreenHtml, type LaunchUpdaterLike, type UpdaterLike } from "./auto-update.js";
+import { SilentUpdateController, updateOnLaunch, updateProgressText, updateScreenHtml, type LaunchUpdaterLike, type UpdaterLike } from "./auto-update.js";
 
 import { LOCAL_SERVER_PORT, LOCAL_SERVER_URL, resolveLocalConnection, type DesktopConfig } from "./local-connection.js";
 
@@ -71,9 +71,10 @@ async function installUpdateAtLaunch(): Promise<boolean> {
   let screen: BrowserWindow | null = null;
   const installed = await updateOnLaunch(updater, {
     show: (version) => { screen = showUpdateScreen(version); },
-    progress: (percent) => {
-      const value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
-      void screen?.webContents.executeJavaScript(`document.getElementById("nabta-update-progress").textContent = "جارٍ التنزيل ${value}%";`).catch(() => undefined);
+    progress: (info) => {
+      const { percent, text } = updateProgressText(info);
+      // JSON.stringify makes the text a safe JS string literal.
+      void screen?.webContents.executeJavaScript(`document.getElementById("nabta-update-bar").style.width = "${percent}%"; document.getElementById("nabta-update-progress").textContent = ${JSON.stringify(text)};`).catch(() => undefined);
     },
     // Only hidden here: destroying the last window would quit the program
     // through window-all-closed before the register window exists.

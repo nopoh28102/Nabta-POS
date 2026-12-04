@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SilentUpdateController, updateOnLaunch, updateScreenHtml, type UpdaterLike } from "./auto-update.js";
+import { SilentUpdateController, updateOnLaunch, updateProgressText, updateScreenHtml, type UpdaterLike } from "./auto-update.js";
 
 class FakeUpdater implements UpdaterLike {
   autoDownload = false;
@@ -51,7 +51,7 @@ describe("silent update controller", () => {
     expect(controller.pendingUpdateVersion).toBe("0.2.39");
     expect(controller.installIfPending()).toBe(true);
     expect(controller.installIfPending()).toBe(false);
-    expect(updater.installs).toEqual([[true, true]]);
+    expect(updater.installs).toEqual([[false, true]]); // visible installer (progress bar), reopens after
     expect(controller.pendingUpdateVersion).toBeNull();
     controller.stop();
   });
@@ -96,7 +96,7 @@ describe("silent update controller", () => {
     }
     const screen = () => {
       const calls: string[] = [];
-      return { calls, ui: { show: (v: string) => calls.push(`show ${v}`), progress: (p: number) => calls.push(`progress ${p}`), close: () => calls.push("close") } };
+      return { calls, ui: { show: (v: string) => calls.push(`show ${v}`), progress: (p: { percent: number }) => calls.push(`progress ${p.percent}`), close: () => calls.push("close") } };
     };
 
     it("shows the update screen, downloads with progress and hands over to the installer when GitHub has a newer version", async () => {
@@ -107,7 +107,7 @@ describe("silent update controller", () => {
       expect(updater.autoDownload).toBe(false);
       expect(updater.allowDowngrade).toBe(false);
       expect(calls).toEqual(["show 0.2.40", "progress 42.4"]);
-      expect(updater.installs).toEqual([[true, true]]);
+      expect(updater.installs).toEqual([[false, true]]); // visible installer (progress bar), reopens after
       expect(updater.removed).toEqual(expect.arrayContaining(["download-progress", "error"]));
     });
 
@@ -144,6 +144,19 @@ describe("silent update controller", () => {
       expect(calls).toEqual(["show 0.2.40", "progress 42.4", "close"]);
       expect(updater.installs).toEqual([]);
     });
+  });
+
+  it("describes download progress in Arabic with size and speed, clamped to 0-100", () => {
+    expect(updateProgressText({ percent: 42.4, transferred: 26_528_563, total: 63_019_008, bytesPerSecond: 1_887_437 }))
+      .toEqual({ percent: 42, text: "جارٍ التنزيل 42% — 25.3 من 60.1 ميجابايت — 1.8 ميجابايت/ث" });
+    expect(updateProgressText({ percent: 140 }).percent).toBe(100);
+    expect(updateProgressText({ percent: Number.NaN })).toEqual({ percent: 0, text: "جارٍ التنزيل 0%" });
+  });
+
+  it("the update screen has a progress bar the download fills", () => {
+    const html = updateScreenHtml("0.2.40");
+    expect(html).toContain('id="nabta-update-bar"');
+    expect(html).toContain('role="progressbar"');
   });
 
   it("renders an Arabic update screen and never injects markup from the version string", () => {
