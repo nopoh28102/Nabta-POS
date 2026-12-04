@@ -21,6 +21,9 @@ const configSchema = z.object({
   TLS_PFX_PASSWORD: z.string().optional(),
   TLS_FINGERPRINT: z.string().optional(),
   BACKUP_DIR: z.string().optional(),
+  // Old desktop default (Documents/Nabta Backups); a saved policy pointing
+  // there is served from BACKUP_DIR instead (see getBackupPolicy).
+  NABTA_LEGACY_BACKUP_DIR: z.string().optional(),
   // Set only by the packaged single-machine desktop host. It permits the
   // loopback-only routes that receive a path chosen through a native dialog.
   NABTA_LOCAL_MODE: z.enum(["0", "1"]).optional(),

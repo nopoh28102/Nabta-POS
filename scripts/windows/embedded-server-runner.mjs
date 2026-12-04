@@ -11,8 +11,8 @@ const programData = process.env.ProgramData ?? "C:\\ProgramData";
 if (localMode && !localRoot) throw new Error("NABTA_LOCAL_DATA_DIR is required in local mode");
 const serverData = localMode ? path.join(localRoot, "runtime") : path.join(programData, "Nabta", "server");
 const dataDir = localMode ? path.join(localRoot, "pglite") : path.join(programData, "Nabta", "data", "pglite");
-// The desktop process supplies a user-visible Documents folder. Keep that
-// location if present; it survives application updates and is outside live data.
+// The desktop process supplies a user-visible folder in the profile (not
+// Documents, which Controlled folder access protects); it survives updates.
 const backupDir = process.env.BACKUP_DIR
   ? path.resolve(process.env.BACKUP_DIR)
   : (localMode ? path.join(localRoot, "backups") : path.join(programData, "Nabta", "backups"));

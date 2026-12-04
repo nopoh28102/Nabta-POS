@@ -141,6 +141,26 @@ function toIso(value: Date | string | null): string | null {
   return Number.isNaN(date.valueOf()) ? null : date.toISOString();
 }
 
+/**
+ * Earlier desktop versions stored backups in Documents, which Windows
+ * "Controlled folder access" protects: every attempt showed the cashier a
+ * security alert. A policy still pointing at that old default follows the
+ * new default folder; any other folder the owner chose is kept as is.
+ */
+export function savedDestinationOrDefault(saved: string | null, config: AppConfig): string {
+  if (!saved) return backupDirectory(config);
+  const legacy = config.NABTA_LEGACY_BACKUP_DIR;
+  if (legacy && samePath(saved, legacy)) return backupDirectory(config);
+  return saved;
+}
+
+function samePath(left: string, right: string): boolean {
+  const normalize = (value: string) => resolve(value).replace(/[\\/]+$/u, "");
+  return process.platform === "win32"
+    ? normalize(left).toLowerCase() === normalize(right).toLowerCase()
+    : normalize(left) === normalize(right);
+}
+
 export async function getBackupPolicy(db: Database, config: AppConfig): Promise<BackupPolicy> {
   const result = await db.query<BackupPolicyRow>(`
     SELECT bp.automatic_enabled, bp.destination_path, bp.interval_days, bp.retention_days,
@@ -152,7 +172,7 @@ export async function getBackupPolicy(db: Database, config: AppConfig): Promise<
     WHERE bp.singleton
   `);
   const row = result.rows[0];
-  const destinationPath = assertSafeBackupDirectory(row?.destination_path ?? backupDirectory(config), config);
+  const destinationPath = assertSafeBackupDirectory(savedDestinationOrDefault(row?.destination_path ?? null, config), config);
   const intervalDays = row?.interval_days ?? AUTOMATIC_BACKUP_INTERVAL_DAYS;
   const retentionDays = row?.retention_days ?? AUTOMATIC_BACKUP_RETENTION_DAYS;
   const lastAutomaticBackupAt = toIso(row?.last_automatic_backup_at ?? null);

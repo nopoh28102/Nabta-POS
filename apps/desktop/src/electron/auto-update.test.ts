@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SilentUpdateController, updateScreenHtml, type UpdaterLike } from "./auto-update.js";
+import { SilentUpdateController, updateOnLaunch, updateScreenHtml, type UpdaterLike } from "./auto-update.js";
 
 class FakeUpdater implements UpdaterLike {
   autoDownload = false;
@@ -10,7 +10,7 @@ class FakeUpdater implements UpdaterLike {
   installs: Array<[boolean | undefined, boolean | undefined]> = [];
   failCheck = false;
   failInstall = false;
-  private listeners = new Map<string, Array<(value: never) => void>>();
+  protected listeners = new Map<string, Array<(value: never) => void>>();
   on(event: string, listener: (value: never) => void): this {
     this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]);
     return this;
@@ -71,6 +71,79 @@ describe("silent update controller", () => {
     expect(controller.installIfPending()).toBe(false);
     expect(controller.pendingUpdateVersion).toBe("0.2.40");
     controller.stop();
+  });
+
+  describe("update on launch", () => {
+    class LaunchUpdater extends FakeUpdater {
+      result: unknown = null;
+      checkDelayMs = 0;
+      failDownload = false;
+      downloads = 0;
+      removed: string[] = [];
+      override async checkForUpdates(): Promise<unknown> {
+        this.checks += 1;
+        if (this.failCheck) throw new Error("offline");
+        if (this.checkDelayMs) await new Promise((resolve) => setTimeout(resolve, this.checkDelayMs));
+        return this.result;
+      }
+      async downloadUpdate(): Promise<unknown> {
+        this.downloads += 1;
+        this.emit("download-progress", { percent: 42.4 });
+        if (this.failDownload) throw new Error("connection reset");
+        return ["installer.exe"];
+      }
+      removeListener(event: string): this { this.removed.push(event); return this; }
+    }
+    const screen = () => {
+      const calls: string[] = [];
+      return { calls, ui: { show: (v: string) => calls.push(`show ${v}`), progress: (p: number) => calls.push(`progress ${p}`), close: () => calls.push("close") } };
+    };
+
+    it("shows the update screen, downloads with progress and hands over to the installer when GitHub has a newer version", async () => {
+      const updater = new LaunchUpdater();
+      updater.result = { isUpdateAvailable: true, updateInfo: { version: "0.2.40" } };
+      const { calls, ui } = screen();
+      await expect(updateOnLaunch(updater, ui, { log: () => undefined })).resolves.toBe(true);
+      expect(updater.autoDownload).toBe(false);
+      expect(updater.allowDowngrade).toBe(false);
+      expect(calls).toEqual(["show 0.2.40", "progress 42.4"]);
+      expect(updater.installs).toEqual([[true, true]]);
+      expect(updater.removed).toEqual(expect.arrayContaining(["download-progress", "error"]));
+    });
+
+    it("opens the installed version without any screen when up to date, offline or slow", async () => {
+      for (const setup of [
+        (u: LaunchUpdater) => { u.result = { isUpdateAvailable: false, updateInfo: { version: "0.2.39" } }; },
+        (u: LaunchUpdater) => { u.failCheck = true; },
+        (u: LaunchUpdater) => { u.result = null; },
+      ]) {
+        const updater = new LaunchUpdater();
+        setup(updater);
+        const { calls, ui } = screen();
+        await expect(updateOnLaunch(updater, ui, { log: () => undefined })).resolves.toBe(false);
+        expect(calls).toEqual([]);
+        expect(updater.installs).toEqual([]);
+      }
+      vi.useFakeTimers();
+      const slow = new LaunchUpdater();
+      slow.result = { isUpdateAvailable: true, updateInfo: { version: "0.2.40" } };
+      slow.checkDelayMs = 60_000;
+      const { calls, ui } = screen();
+      const pending = updateOnLaunch(slow, ui, { checkTimeoutMs: 5_000, log: () => undefined });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await expect(pending).resolves.toBe(false);
+      expect(calls).toEqual([]);
+    });
+
+    it("closes the screen and opens normally when the download fails", async () => {
+      const updater = new LaunchUpdater();
+      updater.result = { isUpdateAvailable: true, updateInfo: { version: "0.2.40" } };
+      updater.failDownload = true;
+      const { calls, ui } = screen();
+      await expect(updateOnLaunch(updater, ui, { log: () => undefined })).resolves.toBe(false);
+      expect(calls).toEqual(["show 0.2.40", "progress 42.4", "close"]);
+      expect(updater.installs).toEqual([]);
+    });
   });
 
   it("renders an Arabic update screen and never injects markup from the version string", () => {
