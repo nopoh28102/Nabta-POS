@@ -41,6 +41,8 @@ jobs:
         run: "& ./tests/local-installer-backup.test.ps1"
       - name: Build and verify the local installer
         run: pnpm package:win
+      - name: Test packaged loopback runtime
+        run: node --test tests/local-bundle-smoke.test.mjs
       - name: Upload unsigned QA artifact (not for public deployment)
         uses: actions/upload-artifact@v4
         with:
